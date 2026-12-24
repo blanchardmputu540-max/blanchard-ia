@@ -1,10 +1,97 @@
 export type AppView = 'chat' | 'video';
 
+export type ThemeMode = 'dark' | 'light';
+
 export type AppLanguage = 'auto' | 'fr' | 'ln' | 'kg';
 
 export type VoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
 export type InputMethod = 'text' | 'voice';
+
+export type DetectedIntent =
+  | 'chat'
+  | 'translation'
+  | 'writing'
+  | 'image'
+  | 'image_edit'
+  | 'logo'
+  | 'poster'
+  | 'social'
+  | 'code'
+  | 'music'
+  | 'video';
+
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'file';
+
+export interface MessageAttachment {
+  id: string;
+  kind: AttachmentKind;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  previewUrl?: string;
+  dataBase64?: string;
+  textContent?: string;
+}
+
+export type PhotoFilter = 'none' | 'bw' | 'sepia' | 'warm';
+
+export interface PhotoEditSettings {
+  filter?: PhotoFilter;
+  brightness?: number;
+  contrast?: number;
+  rotation?: number;
+  cropRatio?: 'original' | VideoAspectRatio;
+  caption?: string;
+}
+
+export type PosterThemeStyle = 'royal' | 'modern' | 'vibrant' | 'elegant' | 'tech';
+
+export interface PosterDesignData {
+  badge?: string;
+  title: string;
+  subtitle?: string;
+  dateTime?: string;
+  location?: string;
+  highlights?: string[];
+  cta?: string;
+  contact?: string;
+  themeStyle: PosterThemeStyle;
+  primaryColor: string;
+  accentColor: string;
+  bgColor: string;
+  textColor?: string;
+}
+
+export interface InlineMediaCard {
+  kind: 'video' | 'music' | 'image' | 'image_edit' | 'logo' | 'poster';
+  status: 'unavailable' | 'local_tool' | 'generating' | 'ready' | 'error';
+  title: string;
+  message: string;
+  aspectRatio?: VideoAspectRatio;
+  showFreeVideoLinks?: boolean;
+  showLocalPhotoEditor?: boolean;
+  showLocalVideoAnimator?: boolean;
+  sourceImageUrl?: string;
+  sourceImageName?: string;
+  generatedImageUrl?: string;
+  generatedImageMime?: string;
+  promptEnglish?: string;
+  provider?: string;
+  errorCode?: string;
+  retryAfterSec?: number;
+  originalPrompt?: string;
+  directUrl?: string;
+  editSettings?: PhotoEditSettings;
+  aiEditUnavailable?: boolean;
+  svgMarkup?: string;
+  svgDataUrl?: string;
+  brandName?: string;
+  posterData?: PosterDesignData;
+  videoMotionPreset?: PhotoMotionPreset | 'fade';
+  videoDurationSec?: number;
+  videoOverlayText?: string;
+}
 
 export type VideoInputMode = 'text' | 'image';
 export type VideoStudioTab = 'studio' | 'photo' | 'text' | 'editor';
@@ -89,6 +176,10 @@ export interface ChatMessage {
   language: AppLanguage;
   inputMethod: InputMethod;
   createdAt: number; // epoch ms for local UI consistency
+  intent?: DetectedIntent;
+  intentLabel?: string;
+  attachments?: MessageAttachment[];
+  inlineCard?: InlineMediaCard;
 }
 
 export interface Conversation {
@@ -105,6 +196,7 @@ export interface UserPreferences {
   preferredLanguage: AppLanguage;
   autoReadAloud: boolean;
   voiceName: VoiceName;
+  theme: ThemeMode;
 }
 
 export const LANGUAGE_OPTIONS: Array<{
@@ -158,32 +250,36 @@ export const VOICE_OPTIONS: Array<{
 
 export const SUGGESTED_PROMPTS: Array<{
   language: AppLanguage;
-  languageLabel: string;
+  badge: string;
   title: string;
   prompt: string;
 }> = [
   {
-    language: 'fr',
-    languageLabel: 'Français',
-    title: 'Présenter BLANCHARD AI',
-    prompt: 'Présente-toi brièvement et explique comment tu peux m’aider au quotidien.',
-  },
-  {
-    language: 'ln',
-    languageLabel: 'Lingala',
-    title: 'Kosolola na lingala',
-    prompt: 'Mbote BLANCHARD AI! Limbola ngai na lingala ndenge nini okoki kosalisa ngai lelo.',
-  },
-  {
-    language: 'kg',
-    languageLabel: 'Kikongo',
-    title: 'Kutuba na kikongo',
-    prompt: 'Mbote BLANCHARD AI! Songisa mono na kikongo mutindu nge lenda sadisa mono.',
+    language: 'auto',
+    badge: 'Français · Lingala · Kikongo',
+    title: 'Traduis un texte en lingala et kikongo',
+    prompt:
+      'Traduis cette phrase en lingala et en kikongo : « Bonjour, bienvenue sur BLANCH IA. Comment puis-je vous aider aujourd’hui ? »',
   },
   {
     language: 'fr',
-    languageLabel: 'Français',
-    title: 'Idées de projets',
-    prompt: 'Propose-moi 3 idées innovantes de projets technologiques utiles en Afrique centrale.',
+    badge: 'Rédaction & courrier',
+    title: 'Rédige une lettre ou un message pro',
+    prompt:
+      'Rédige un message professionnel court et convaincant pour présenter un nouveau service numérique à un client à Kinshasa.',
+  },
+  {
+    language: 'fr',
+    badge: 'Paroles & musique',
+    title: 'Écris une chanson rumba sur la famille',
+    prompt:
+      'Écris-moi une chanson complète style rumba congolaise sur l’unité familiale, avec couplets, refrain, pont et conseils d’instruments.',
+  },
+  {
+    language: 'fr',
+    badge: 'Vidéo 9:16 & prompt',
+    title: 'Prépare une vidéo africaine verticale',
+    prompt:
+      'Crée-moi une vidéo verticale 9:16 réaliste d’un marché africain vivant le matin avec des tissus wax colorés et une lumière dorée.',
   },
 ];

@@ -1,36 +1,33 @@
-import { GoogleGenAI } from '@google/genai';
+import {
+  ALLOWED_AUDIO_MIMES,
+  ALLOWED_GENRES,
+  ALLOWED_IMAGE_MIMES,
+  ALLOWED_LANGUAGES,
+  ALLOWED_SETTINGS,
+  ALLOWED_STYLES,
+  ALLOWED_VOICES,
+  TEXT_MODEL,
+  TRANSCRIBE_MODEL,
+  TTS_MODEL,
+  buildDiagnosticStatus,
+  cleanApiKey,
+  createGeminiClients,
+  detectAspectRatio,
+  executeBrainTurn,
+  fetchPollinationsImage,
+  isPlaceholderKey,
+  translateImagePromptToEnglish,
+} from '../../shared/aiBrain.ts';
 
 /**
  * Fonction Netlify v2 (Web Standard Request/Response) pour BLANCHARD AI.
- * Gère toutes les routes /api/* avec streaming SSE, validation stricte des entrées,
- * extraction précise des erreurs Gemini (status + body JSON) et conservation
- * sécurisée de GEMINI_API_KEY côté serveur uniquement.
+ * Partage exactement le même cerveau multimodal à outils (Function Calling)
+ * que server.ts via shared/aiBrain.ts.
  */
 
 export const config = {
   path: '/api/*',
 };
-
-const ALLOWED_LANGUAGES = new Set(['auto', 'fr', 'ln', 'kg']);
-const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
-const ALLOWED_AUDIO_MIMES = new Set([
-  'audio/webm',
-  'audio/mp4',
-  'audio/m4a',
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/ogg',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/aac',
-]);
-const ALLOWED_SETTINGS = new Set(['village', 'marche', 'ville', 'ecole', 'eglise', 'famille']);
-const ALLOWED_GENRES = new Set(['dramatique', 'comique', 'romantique', 'educative']);
-const ALLOWED_STYLES = new Set(['realistic', '3d']);
-
-const TEXT_MODEL = 'gemini-3.5-flash-lite';
-const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
-const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -38,7 +35,6 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Permissions-Policy': 'microphone=(self)',
 };
 
-// Limiteur de débit léger en mémoire (par instance de fonction)
 const rateBuckets = new Map<string, number[]>();
 const RATE_WINDOW_MS = 60_000;
 
@@ -74,29 +70,7 @@ function jsonResponse(payload: Record<string, unknown>, status = 200): Response 
 }
 
 function getApiKey(): string {
-  const raw = process.env.GEMINI_API_KEY || '';
-  return raw.trim().replace(/^["']|["']$/g, '').trim();
-}
-
-function isPlaceholderKey(key: string): boolean {
-  if (!key) return true;
-  const upper = key.toUpperCase();
-  return (
-    upper.startsWith('YOUR_') ||
-    upper.startsWith('MY_') ||
-    upper === 'UNDEFINED' ||
-    upper === 'NULL' ||
-    upper === 'REPLACE_ME'
-  );
-}
-
-function createClients(apiKey: string) {
-  const ai = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-  return { ai, audioAi: ai };
+  return cleanApiKey(process.env.GEMINI_API_KEY);
 }
 
 function ensureApiKey(): Response | null {
@@ -122,30 +96,6 @@ function ensureApiKey(): Response | null {
     );
   }
   return null;
-}
-
-function buildSystemInstruction(language: string): string {
-  const langRule =
-    language === 'fr'
-      ? 'Langue imposée : réponds uniquement en français clair, naturel et professionnel.'
-      : language === 'ln'
-        ? 'Langue imposée : réponds en lingala naturel, clair, respectueux et facile à lire (lingala standard de Kinshasa / Brazzaville). Si un terme technique n’a pas d’équivalent courant, explique-le simplement entre parenthèses.'
-        : language === 'kg'
-          ? 'Langue imposée : réponds en kikongo (kituba / kikongo ya leta) naturel, clair et respectueux. Si un terme technique est complexe, explique-le brièvement entre parenthèses.'
-          : 'Détection automatique : détecte automatiquement la langue de l’utilisateur (français, lingala, kikongo ou autre) et réponds dans la même langue avec fluidité. Si l’utilisateur mélange français et lingala/kikongo, adapte-toi naturellement.';
-
-  return [
-    'Tu es BLANCH NET IA, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
-    'Ton créateur officiel est l’Ingénieur BLANCHARD MPUTU.',
-    'Si l’utilisateur te demande qui t’a créé ou conçu, réponds fièrement que tu as été créé par l’Ingénieur BLANCHARD MPUTU.',
-    'Tu comprends et parles couramment le français, le lingala et le kikongo.',
-    langRule,
-    'Règles de réponse :',
-    '- Donne des réponses précises, structurées et immédiatement utiles.',
-    '- Utilise Markdown proprement (listes courtes, gras léger, blocs de code si nécessaire) sans surcharger.',
-    '- Ne mentionne jamais de clé API, de configuration technique interne ni le nom brut d’un modèle sous-jacent.',
-    '- Sois concis mais complet pour que les réponses restent confortables à lire sur un téléphone Android et agréables à écouter à haute voix.',
-  ].join('\n');
 }
 
 function stripMarkdownForSpeech(text: string): string {
@@ -221,7 +171,7 @@ function extractGeminiErrorDetails(error: unknown): ParsedUpstreamError {
     try {
       parseErrorObject(JSON.parse(rec.body));
     } catch {
-      // body non JSON — on conserve le message existant
+      // ignore non-JSON body
     }
   } else if (rec.body && typeof rec.body === 'object') {
     parseErrorObject(rec.body);
@@ -256,7 +206,6 @@ function mapGeminiError(
     })
   );
 
-  // Clé API invalide, absente, refusée ou restreinte par domaine/IP
   if (
     details.reason === 'API_KEY_INVALID' ||
     details.reason === 'API_KEY_HTTP_REFERRER_BLOCKED' ||
@@ -274,11 +223,10 @@ function mapGeminiError(
       status: 502,
       code: details.reason || 'API_KEY_INVALID',
       message:
-        'La clé API Gemini configurée sur Netlify est invalide ou restreinte. Vérifiez GEMINI_API_KEY (sans guillemets ni espaces, et sans restriction de domaine HTTP) dans Netlify puis redéployez.',
+        'La clé API Gemini configurée sur Netlify est invalide ou restreinte. Vérifiez GEMINI_API_KEY (sans guillemets ni espaces) dans Netlify puis redéployez.',
     };
   }
 
-  // Quota ou limite atteinte
   if (
     details.httpStatus === 429 ||
     details.apiStatus === 'RESOURCE_EXHAUSTED' ||
@@ -293,7 +241,6 @@ function mapGeminiError(
     };
   }
 
-  // Modèle ou endpoint introuvable
   if (
     details.httpStatus === 404 ||
     details.apiStatus === 'NOT_FOUND' ||
@@ -304,11 +251,10 @@ function mapGeminiError(
       status: 502,
       code: 'MODEL_NOT_FOUND',
       message:
-        'Le modèle ou le service Gemini demandé n’est pas disponible pour cette clé API. Vérifiez que votre clé provient bien de Google AI Studio et que le déploiement est à jour.',
+        'Le modèle ou le service Gemini demandé n’est pas disponible pour cette clé API.',
     };
   }
 
-  // Erreur de délai d’attente ou réseau
   if (
     details.httpStatus === 408 ||
     details.httpStatus === 504 ||
@@ -322,11 +268,10 @@ function mapGeminiError(
       status: 504,
       code: 'NETWORK_ERROR',
       message:
-        'La connexion entre Netlify et Gemini a expiré ou a été interrompue. Veuillez réessayer dans quelques secondes.',
+        'La connexion entre Netlify et Gemini a expiré ou a été interrompue. Veuillez réessayer.',
     };
   }
 
-  // Requête rejetée par Gemini (400 hors clé invalide)
   if (details.httpStatus === 400 || details.apiStatus === 'INVALID_ARGUMENT') {
     return {
       status: 400,
@@ -336,7 +281,6 @@ function mapGeminiError(
     };
   }
 
-  // Indisponibilité temporaire Gemini (503 / 500 côté Google)
   if (details.httpStatus >= 500 || details.apiStatus === 'UNAVAILABLE' || details.apiStatus === 'INTERNAL') {
     return {
       status: 502,
@@ -349,7 +293,7 @@ function mapGeminiError(
   return {
     status: 500,
     code: details.reason || details.errorName || 'UPSTREAM_ERROR',
-    message: `Une erreur est survenue lors de la communication avec BLANCH NET IA (${details.reason || details.errorName}). Veuillez réessayer.`,
+    message: `Une erreur est survenue lors de la communication avec BLANCH IA (${details.reason || details.errorName}). Veuillez réessayer.`,
   };
 }
 
@@ -390,8 +334,12 @@ async function handleChat(req: Request): Promise<Response> {
   }
 
   const trimmedMessages = rawMessages.slice(-24);
+  type ContentPart =
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mime_type: string }
+    | { type: 'document'; data: string; mime_type: string };
   const inputSteps: Array<
-    | { type: 'user_input'; content: Array<{ type: 'text'; text: string }> }
+    | { type: 'user_input'; content: ContentPart[] }
     | { type: 'model_output'; content: Array<{ type: 'text'; text: string }> }
   > = [];
 
@@ -426,61 +374,100 @@ async function handleChat(req: Request): Promise<Response> {
     return jsonResponse({ error: 'Le dernier message doit provenir de l’utilisateur.' }, 400);
   }
 
-  const { ai } = createClients(getApiKey());
+  const lastStep = inputSteps[inputSteps.length - 1];
+  const lastParts: ContentPart[] = lastStep.type === 'user_input' ? lastStep.content : [];
+
+  let hasImageAttachment = false;
+  const rawAttachment = body.attachment;
+  if (rawAttachment && typeof rawAttachment === 'object' && !Array.isArray(rawAttachment)) {
+    const att = rawAttachment as Record<string, unknown>;
+    if (att.kind === 'image') {
+      const mimeType =
+        typeof att.mimeType === 'string'
+          ? att.mimeType.split(';')[0].trim().toLowerCase()
+          : '';
+      const dataBase64 = typeof att.dataBase64 === 'string' ? att.dataBase64.trim() : '';
+      if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+        return jsonResponse(
+          { error: 'Format d’image non pris en charge (utilisez JPG, PNG ou WebP).' },
+          400
+        );
+      }
+      if (!dataBase64 || dataBase64.length > 6_000_000) {
+        return jsonResponse(
+          { error: 'Image trop volumineuse (maximum ~4 Mo).' },
+          400
+        );
+      }
+      hasImageAttachment = true;
+      lastStep.content = [
+        { type: 'image', data: dataBase64, mime_type: mimeType },
+        ...lastParts,
+      ];
+    } else if (att.kind === 'pdf') {
+      const dataBase64 = typeof att.dataBase64 === 'string' ? att.dataBase64.trim() : '';
+      if (!dataBase64 || dataBase64.length > 5_800_000) {
+        return jsonResponse({ error: 'Document PDF trop volumineux (maximum 4 Mo).' }, 400);
+      }
+      lastStep.content = [
+        { type: 'document', data: dataBase64, mime_type: 'application/pdf' },
+        ...lastParts,
+      ];
+    } else if (att.kind === 'file') {
+      const fileName = typeof att.name === 'string' ? att.name.slice(0, 120) : 'fichier.txt';
+      const fileText = typeof att.textContent === 'string' ? att.textContent.slice(0, 24_000) : '';
+      if (fileText.trim()) {
+        const firstText = lastParts.find(
+          (c): c is { type: 'text'; text: string } => c.type === 'text'
+        );
+        if (firstText) {
+          firstText.text = `${firstText.text}\n\n[Contenu du fichier joint « ${fileName} »]\n${fileText}`;
+        }
+      }
+    }
+  }
+
+  const finalParts: ContentPart[] = lastStep.type === 'user_input' ? lastStep.content : [];
+  const lastUserText =
+    finalParts.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text ?? '';
+
+  const { ai } = createGeminiClients(getApiKey());
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      let streamClosed = false;
       const sendEvent = (payload: Record<string, unknown>) => {
+        if (streamClosed) return;
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
         } catch {
-          // Flux fermé par le client
+          streamClosed = true;
         }
       };
 
       sendEvent({ type: 'start' });
 
-      const requestInput = inputSteps.length === 1 ? inputSteps[0].content[0].text : inputSteps;
-      const systemInstruction = buildSystemInstruction(language);
+      const hasBinaryAttachment =
+        hasImageAttachment ||
+        (lastStep.type === 'user_input' && lastStep.content.some((c) => c.type === 'document'));
+      const requestInput =
+        inputSteps.length === 1 && !hasBinaryAttachment
+          ? (inputSteps[0].content[0] as { type: 'text'; text: string }).text
+          : inputSteps.length === 1 && hasBinaryAttachment
+            ? inputSteps[0].content
+            : inputSteps;
 
-      let emittedAny = false;
       try {
-        const geminiStream = await ai.interactions.create({
-          model: TEXT_MODEL,
-          input: requestInput,
-          system_instruction: systemInstruction,
-          stream: true,
-          store: false,
+        const { emittedAny } = await executeBrainTurn({
+          ai,
+          requestInput,
+          lastUserText,
+          language,
+          hasImageAttachment,
+          isAborted: () => streamClosed,
+          sendEvent,
         });
-
-        for await (const event of geminiStream) {
-          if (
-            event.event_type === 'step.delta' &&
-            event.delta &&
-            event.delta.type === 'text' &&
-            typeof event.delta.text === 'string' &&
-            event.delta.text.length > 0
-          ) {
-            emittedAny = true;
-            sendEvent({ type: 'delta', text: event.delta.text });
-          }
-        }
-
-        if (!emittedAny) {
-          // Fallback non-streaming si le flux n'a émis aucun fragment
-          const fallback = await ai.interactions.create({
-            model: TEXT_MODEL,
-            input: requestInput,
-            system_instruction: systemInstruction,
-            store: false,
-          });
-          const text = (fallback.output_text ?? '').trim();
-          if (text) {
-            emittedAny = true;
-            sendEvent({ type: 'delta', text });
-          }
-        }
 
         if (!emittedAny) {
           sendEvent({
@@ -491,46 +478,8 @@ async function handleChat(req: Request): Promise<Response> {
         } else {
           sendEvent({ type: 'done' });
         }
-      } catch (streamError) {
-        // Si aucun fragment n'a été émis et que ce n'est pas une erreur définitive de clé/quota/400/404,
-        // tenter un appel direct sans streaming avant de remonter l'erreur réelle.
-        const initialDetails = extractGeminiErrorDetails(streamError);
-        const isDefinitiveError =
-          initialDetails.httpStatus === 400 ||
-          initialDetails.httpStatus === 401 ||
-          initialDetails.httpStatus === 403 ||
-          initialDetails.httpStatus === 404 ||
-          initialDetails.httpStatus === 429 ||
-          initialDetails.reason === 'API_KEY_INVALID' ||
-          initialDetails.reason === 'API_KEY_HTTP_REFERRER_BLOCKED' ||
-          initialDetails.reason === 'API_KEY_SERVICE_BLOCKED' ||
-          initialDetails.apiStatus === 'UNAUTHENTICATED' ||
-          initialDetails.apiStatus === 'PERMISSION_DENIED' ||
-          initialDetails.apiStatus === 'RESOURCE_EXHAUSTED';
-
-        if (!emittedAny && !isDefinitiveError) {
-          try {
-            const fallback = await ai.interactions.create({
-              model: TEXT_MODEL,
-              input: requestInput,
-              system_instruction: systemInstruction,
-              store: false,
-            });
-            const text = (fallback.output_text ?? '').trim();
-            if (text) {
-              emittedAny = true;
-              sendEvent({ type: 'delta', text });
-              sendEvent({ type: 'done' });
-              return;
-            }
-          } catch (fallbackError) {
-            const mappedFallback = mapGeminiError(fallbackError, 'chat:fallback');
-            sendEvent({ type: 'error', code: mappedFallback.code, message: mappedFallback.message });
-            return;
-          }
-        }
-
-        const mapped = mapGeminiError(streamError, 'chat');
+      } catch (err) {
+        const mapped = mapGeminiError(err, 'chat');
         sendEvent({ type: 'error', code: mapped.code, message: mapped.message });
       } finally {
         try {
@@ -600,7 +549,7 @@ async function handleTranscribe(req: Request): Promise<Response> {
           : 'La langue parlée peut être le français, le lingala ou le kikongo.';
 
   try {
-    const { audioAi } = createClients(getApiKey());
+    const { audioAi } = createGeminiClients(getApiKey());
     const interaction = await audioAi.interactions.create({
       model: TRANSCRIBE_MODEL,
       input: [
@@ -666,7 +615,7 @@ async function handleTts(req: Request): Promise<Response> {
         : 'Warm, clear, articulate French assistant voice with natural pacing.';
 
   try {
-    const { audioAi } = createClients(getApiKey());
+    const { audioAi } = createGeminiClients(getApiKey());
     const interaction = await audioAi.interactions.create({
       model: TTS_MODEL,
       input: [
@@ -771,7 +720,7 @@ async function handleVideoTranslate(req: Request): Promise<Response> {
   if (rawCharacters) contextLines.push(`Characters detail: ${rawCharacters}`);
 
   try {
-    const { ai } = createClients(getApiKey());
+    const { ai } = createGeminiClients(getApiKey());
     const interaction = await ai.interactions.create({
       model: TEXT_MODEL,
       system_instruction: [
@@ -794,10 +743,7 @@ async function handleVideoTranslate(req: Request): Promise<Response> {
       return jsonResponse({ error: 'La traduction automatique a retourné un résultat vide.' }, 502);
     }
 
-    return jsonResponse({
-      englishPrompt,
-      sourceLanguage: language,
-    });
+    return jsonResponse({ englishPrompt, sourceLanguage: language });
   } catch (error) {
     const mapped = mapGeminiError(error, 'video/translate');
     return jsonResponse({ code: mapped.code, error: mapped.message }, mapped.status);
@@ -834,10 +780,64 @@ async function handleVideoGenerate(req: Request): Promise<Response> {
       aspectRatio,
       error: 'Service vidéo non connecté',
       detail:
-        'Aucun moteur de génération vidéo IA gratuit n’est actuellement connecté à l’API serveur (sans carte bancaire). Aucune vidéo n’est simulée. Vous pouvez utiliser les moteurs externes gratuits ci-dessous ou le Montage gratuit.',
+        'Aucun moteur de génération vidéo IA gratuit n’est actuellement connecté à l’API serveur (sans carte bancaire). Aucune vidéo n’est simulée.',
     },
     503
   );
+}
+
+async function handleImageGenerate(req: Request): Promise<Response> {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`image_gen:${ip}`, 15)) {
+    return jsonResponse(
+      { errorCode: 'RATE_LIMIT', error: 'Trop de demandes d’images. Patientez une minute.' },
+      429
+    );
+  }
+
+  const body = await readJsonBody(req);
+  if (!body) return jsonResponse({ error: 'Requête invalide.' }, 400);
+
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const suppliedEnglish = typeof body.promptEnglish === 'string' ? body.promptEnglish.trim() : '';
+  if (!rawPrompt && !suppliedEnglish) {
+    return jsonResponse({ error: 'Veuillez décrire l’image à créer.' }, 400);
+  }
+  if (rawPrompt.length > 2500 || suppliedEnglish.length > 1000) {
+    return jsonResponse({ error: 'Description trop longue.' }, 400);
+  }
+
+  const aspectRatio: '9:16' | '16:9' | '1:1' =
+    body.aspectRatio === '9:16' || body.aspectRatio === '16:9' || body.aspectRatio === '1:1'
+      ? body.aspectRatio
+      : detectAspectRatio(rawPrompt, '1:1');
+
+  const promptEnglish = suppliedEnglish || (await translateImagePromptToEnglish(rawPrompt, getApiKey()));
+  const gen = await fetchPollinationsImage(promptEnglish, aspectRatio, 24_000);
+
+  if (!gen.ok || !gen.base64) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: gen.errorCode,
+        error: gen.error || 'Échec de la génération d’image.',
+        retryAfterSec: gen.retryAfterSec,
+        promptEnglish,
+        directUrl: gen.directUrl,
+      },
+      gen.errorCode === 'FREE_LIMIT' ? 429 : 502
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    imageUrl: `data:${gen.mimeType || 'image/jpeg'};base64,${gen.base64}`,
+    mimeType: gen.mimeType || 'image/jpeg',
+    promptEnglish,
+    provider: gen.provider || 'Pollinations',
+    aspectRatio,
+    directUrl: gen.directUrl,
+  });
 }
 
 export default async function handler(req: Request): Promise<Response> {
@@ -868,6 +868,9 @@ export default async function handler(req: Request): Promise<Response> {
       apiVersion: 'v1beta',
     });
   }
+  if (pathname === '/api/diagnostics' && method === 'GET') {
+    return jsonResponse(buildDiagnosticStatus(process.env));
+  }
   if (pathname === '/api/chat' && method === 'POST') {
     return handleChat(req);
   }
@@ -889,6 +892,9 @@ export default async function handler(req: Request): Promise<Response> {
   }
   if (pathname === '/api/video/generate' && method === 'POST') {
     return handleVideoGenerate(req);
+  }
+  if (pathname === '/api/image/generate' && method === 'POST') {
+    return handleImageGenerate(req);
   }
 
   return jsonResponse({ error: 'Endpoint API introuvable.' }, 404);

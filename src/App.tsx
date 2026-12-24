@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Menu, Plus, AlertCircle, X, Volume2, VolumeX, Film, MessageSquare } from 'lucide-react';
+import { AlertCircle, Menu, PanelLeft, Plus, Volume2, VolumeX, X } from 'lucide-react';
 import { auth, googleProvider, testFirestoreConnection } from './lib/firebase';
 import {
   createCloudConversation,
@@ -21,24 +21,25 @@ import {
   saveLocalPreferences,
   updateCloudConversationMeta,
 } from './lib/storage';
-import { speechPlayer } from './lib/audio';
+import { speechPlayer, transcribeAudioBlob } from './lib/audio';
 import { Sidebar } from './components/Sidebar';
+import { BrandMark } from './components/BrandMark';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { ChatMessageItem } from './components/ChatMessageItem';
-import { ChatComposer } from './components/ChatComposer';
-import { VideoStudio } from './components/VideoStudio';
+import { ChatComposer, type SelectedAttachment } from './components/ChatComposer';
 import type {
   AppLanguage,
-  AppView,
   ChatMessage,
   Conversation,
+  DetectedIntent,
+  InlineMediaCard,
   InputMethod,
   UserPreferences,
 } from './types';
 
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [activeView, setActiveView] = useState<AppView>('chat');
+  const [desktopSidebarVisible, setDesktopSidebarVisible] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
@@ -61,12 +62,24 @@ export default function App() {
     content: string;
     inputMethod: InputMethod;
     language: AppLanguage;
+    attachment?: SelectedAttachment;
   } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUpRef = useRef(false);
+
+  // Sync light / dark theme class and browser theme-color
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.remove('theme-light', 'theme-dark');
+    root.classList.add(preferences.theme === 'light' ? 'theme-light' : 'theme-dark');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', preferences.theme === 'light' ? '#F8FAFC' : '#060D1F');
+    }
+  }, [preferences.theme]);
 
   // Validate Firestore connectivity once on boot
   useEffect(() => {
@@ -144,7 +157,13 @@ export default function App() {
       setPreferences((prev) => {
         const next: UserPreferences = { ...prev, ...patch };
         saveLocalPreferences(next);
-        if (user && user.emailVerified) {
+        if (
+          user &&
+          user.emailVerified &&
+          (patch.preferredLanguage !== undefined ||
+            patch.autoReadAloud !== undefined ||
+            patch.voiceName !== undefined)
+        ) {
           void saveCloudPreferences(user.uid, next).catch((err) => {
             console.error('Failed to save preferences:', err);
           });
@@ -164,6 +183,7 @@ export default function App() {
       abortControllerRef.current?.abort();
       setIsStreaming(false);
       setBannerError(null);
+      setLastFailedRequest(null);
       userScrolledUpRef.current = false;
 
       setActiveConversationId(convId);
@@ -193,6 +213,7 @@ export default function App() {
     abortControllerRef.current?.abort();
     setIsStreaming(false);
     setBannerError(null);
+    setLastFailedRequest(null);
     setActiveConversationId(null);
     setMessages([]);
     userScrolledUpRef.current = false;
@@ -300,10 +321,11 @@ export default function App() {
     async (
       rawContent: string,
       inputMethod: InputMethod,
-      overrideLanguage?: AppLanguage
+      overrideLanguage?: AppLanguage,
+      attachment?: SelectedAttachment
     ) => {
       const content = rawContent.trim();
-      if (!content || isStreaming) return;
+      if ((!content && !attachment) || isStreaming) return;
 
       const activeLang = overrideLanguage ?? preferences.preferredLanguage;
       if (overrideLanguage && overrideLanguage !== preferences.preferredLanguage) {
@@ -350,6 +372,19 @@ export default function App() {
       const userMsgId = createId('msg');
       const assistantMsgId = createId('msg');
 
+      const uiAttachment = attachment
+        ? [
+            {
+              id: attachment.id,
+              kind: attachment.kind,
+              name: attachment.name,
+              mimeType: attachment.mimeType,
+              sizeBytes: attachment.sizeBytes,
+              previewUrl: attachment.previewUrl,
+            },
+          ]
+        : undefined;
+
       const userMsg: ChatMessage = {
         id: userMsgId,
         conversationId: convId,
@@ -358,6 +393,7 @@ export default function App() {
         language: activeLang,
         inputMethod,
         createdAt: now,
+        attachments: uiAttachment,
       };
 
       const assistantPlaceholder: ChatMessage = {
@@ -369,11 +405,6 @@ export default function App() {
         inputMethod: 'text',
         createdAt: now + 1,
       };
-
-      const historyForApi = [...messages, userMsg].map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
 
       setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
       setIsStreaming(true);
@@ -391,6 +422,67 @@ export default function App() {
         saveLocalMessages(convId, [...messages, userMsg]);
       }
 
+      let promptForApi = content;
+      let apiAttachment: Record<string, unknown> | undefined;
+
+      // Handle attached audio: transcribe with free Gemini transcribe route if size permits
+      if (attachment?.kind === 'audio' && attachment.rawFile) {
+        if (attachment.rawFile.size <= 4_200_000) {
+          try {
+            const transcript = await transcribeAudioBlob(attachment.rawFile, activeLang);
+            if (transcript.trim()) {
+              promptForApi = `${content}\n\n[Transcription de l’audio joint « ${attachment.name} »]\n${transcript.trim()}`;
+            }
+          } catch (err) {
+            const warn =
+              err instanceof Error
+                ? err.message
+                : 'Impossible de transcrire ce fichier audio.';
+            setBannerError(`${warn} L’audio reste affiché dans la discussion.`);
+          }
+        }
+      } else if (attachment?.kind === 'image' && attachment.dataBase64) {
+        apiAttachment = {
+          kind: 'image',
+          mimeType: attachment.mimeType,
+          dataBase64: attachment.dataBase64,
+        };
+      } else if (
+        attachment?.kind === 'file' &&
+        attachment.mimeType === 'application/pdf' &&
+        attachment.dataBase64
+      ) {
+        apiAttachment = {
+          kind: 'pdf',
+          name: attachment.name,
+          mimeType: 'application/pdf',
+          dataBase64: attachment.dataBase64,
+        };
+      } else if (attachment?.kind === 'file' && attachment.textContent) {
+        apiAttachment = {
+          kind: 'file',
+          name: attachment.name,
+          textContent: attachment.textContent,
+        };
+      }
+
+      const historyForApi = [
+        ...messages.map((m) => {
+          if (
+            m.role === 'assistant' &&
+            m.inlineCard?.kind === 'image' &&
+            m.inlineCard.promptEnglish
+          ) {
+            return {
+              role: m.role,
+              content: `${m.content}\n[Dernière image générée — prompt anglais: ${m.inlineCard.promptEnglish} | format: ${m.inlineCard.aspectRatio || '1:1'}]`,
+            };
+          }
+          return { role: m.role, content: m.content };
+        }),
+        { role: 'user' as const, content: promptForApi },
+      ];
+
       const controller = new AbortController();
       abortControllerRef.current = controller;
       let timedOut = false;
@@ -398,9 +490,12 @@ export default function App() {
       const timeoutId = window.setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, 35_000);
+      }, 45_000);
 
       let accumulated = '';
+      let detectedIntent: DetectedIntent | undefined;
+      let detectedIntentLabel: string | undefined;
+      let inlineCard: InlineMediaCard | undefined;
       let streamError: string | null = null;
 
       const processSseChunk = (rawBlock: string) => {
@@ -416,8 +511,37 @@ export default function App() {
               text?: string;
               message?: string;
               error?: string;
+              intent?: DetectedIntent;
+              label?: string;
+              card?: InlineMediaCard;
             };
-            if (evt.type === 'delta' && evt.text) {
+            if (evt.type === 'intent' && evt.intent) {
+              detectedIntent = evt.intent;
+              detectedIntentLabel = evt.label;
+              const intentSnap = evt.intent;
+              const labelSnap = evt.label;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, intent: intentSnap, intentLabel: labelSnap }
+                    : m
+                )
+              );
+            } else if (evt.type === 'inline_card' && evt.card) {
+              const enrichedCard: InlineMediaCard = {
+                ...evt.card,
+                sourceImageUrl:
+                  attachment?.kind === 'image' ? attachment.previewUrl : undefined,
+                sourceImageName:
+                  attachment?.kind === 'image' ? attachment.name : undefined,
+              };
+              inlineCard = enrichedCard;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, inlineCard: enrichedCard } : m
+                )
+              );
+            } else if (evt.type === 'delta' && evt.text) {
               accumulated += evt.text;
               const snapshot = accumulated;
               setMessages((prev) =>
@@ -444,6 +568,7 @@ export default function App() {
           body: JSON.stringify({
             messages: historyForApi,
             language: activeLang,
+            ...(apiAttachment ? { attachment: apiAttachment } : {}),
           }),
           signal: controller.signal,
         });
@@ -455,12 +580,12 @@ export default function App() {
             const errJson = JSON.parse(rawErr) as { error?: string; message?: string };
             parsedErr = errJson.error || errJson.message || '';
           } catch {
-            // Réponse HTML/texte d'une passerelle (ex. timeout Netlify 502/504)
+            // Gateway HTML/text error
           }
           throw new Error(
             parsedErr ||
               (response.status === 502 || response.status === 504
-                ? 'Le serveur Netlify n’a pas répondu à temps. Veuillez réessayer.'
+                ? 'Le serveur n’a pas répondu à temps. Veuillez réessayer.'
                 : `Le serveur a renvoyé une erreur (${response.status}). Veuillez réessayer.`)
           );
         }
@@ -472,9 +597,7 @@ export default function App() {
             error?: string;
             message?: string;
           };
-          if (data.error) {
-            throw new Error(data.error);
-          }
+          if (data.error) throw new Error(data.error);
           const reply = (data.text || data.message || '').trim();
           if (reply) {
             accumulated = reply;
@@ -500,21 +623,18 @@ export default function App() {
             }
           }
 
-          // Flush any remaining SSE line not terminated by a blank line
           if (buffer.trim()) {
             processSseChunk(buffer);
           }
         } else {
           const fallbackText = await response.text().catch(() => '');
-          if (fallbackText.trim()) {
-            processSseChunk(fallbackText);
-          }
+          if (fallbackText.trim()) processSseChunk(fallbackText);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           if (timedOut) {
             streamError =
-              'Le délai d’attente a été dépassé (35 s). Vérifiez votre connexion et réessayez.';
+              'Le délai d’attente a été dépassé (45 s). Vérifiez votre connexion et réessayez.';
           } else {
             stoppedByUser = true;
           }
@@ -522,7 +642,7 @@ export default function App() {
           streamError =
             err instanceof Error
               ? err.message
-              : 'Connexion interrompue avec BLANCH NET IA.';
+              : 'Connexion interrompue avec BLANCH IA.';
         }
       } finally {
         window.clearTimeout(timeoutId);
@@ -532,12 +652,12 @@ export default function App() {
 
       if (!streamError && !stoppedByUser && !accumulated.trim()) {
         streamError =
-          'Aucune réponse n’a été reçue de BLANCH NET IA. Vérifiez la configuration Gemini et réessayez.';
+          'Aucune réponse n’a été reçue de BLANCH IA. Vérifiez la configuration Gemini et réessayez.';
       }
 
       if (streamError) {
         setBannerError(streamError);
-        setLastFailedRequest({ content, inputMethod, language: activeLang });
+        setLastFailedRequest({ content, inputMethod, language: activeLang, attachment });
       }
 
       const finalAssistantText = accumulated.trim();
@@ -547,6 +667,9 @@ export default function App() {
         const finalizedAssistant: ChatMessage = {
           ...assistantPlaceholder,
           content: finalAssistantText,
+          intent: detectedIntent,
+          intentLabel: detectedIntentLabel,
+          inlineCard,
         };
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantMsgId ? finalizedAssistant : m))
@@ -588,12 +711,10 @@ export default function App() {
           );
         }
 
-        // Automatically read aloud if enabled in preferences
         if (preferences.autoReadAloud && !streamError) {
           void handleToggleSpeak(finalizedAssistant);
         }
       } else {
-        // Remove empty assistant placeholder if generation failed before emitting text
         setMessages((prev) => prev.filter((m) => m.id !== assistantMsgId));
         if (!useCloud) {
           saveLocalMessages(convId, [...messages, userMsg]);
@@ -613,231 +734,242 @@ export default function App() {
     ]
   );
 
+  const handleUpdateMessageCard = useCallback(
+    (messageId: string, nextCard: InlineMediaCard) => {
+      setMessages((prev) => {
+        const updated = prev.map((m) =>
+          m.id === messageId ? { ...m, inlineCard: nextCard } : m
+        );
+        if (activeConversationId && !(user && user.emailVerified)) {
+          saveLocalMessages(activeConversationId, updated);
+        }
+        return updated;
+      });
+    },
+    [activeConversationId, user]
+  );
+
   const activeConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
 
   return (
-    <div className="h-dvh w-full flex overflow-hidden bg-[#060D1F] text-[#F1F5F9]">
-      <Sidebar
-        isOpen={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
-        activeView={activeView}
-        onChangeView={(view) => {
-          setActiveView(view);
-          if (view === 'video') {
-            speechPlayer.stop();
-            setSpeakingMessageId(null);
-            setLoadingAudioId(null);
-          }
-        }}
-        conversations={conversations}
-        activeConversationId={activeConversationId}
-        onSelectConversation={(id) => void handleSelectConversation(id)}
-        onNewConversation={handleNewConversation}
-        onDeleteConversation={(id) => void handleDeleteConversation(id)}
-        user={user}
-        authBusy={!authReady || authBusy}
-        onSignIn={() => void handleSignIn()}
-        onSignOut={() => void handleSignOut()}
-        preferences={preferences}
-        onUpdatePreferences={handleUpdatePreferences}
-      />
+    <div className="h-dvh w-full flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <div className={`${desktopSidebarVisible ? 'md:flex' : 'md:hidden'} shrink-0`}>
+        <Sidebar
+          isOpen={sidebarOpen}
+          onClose={() => setSidebarOpen(false)}
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          onSelectConversation={(id) => void handleSelectConversation(id)}
+          onNewConversation={handleNewConversation}
+          onDeleteConversation={(id) => void handleDeleteConversation(id)}
+          user={user}
+          authBusy={!authReady || authBusy}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          preferences={preferences}
+          onUpdatePreferences={handleUpdatePreferences}
+        />
+      </div>
 
-      {/* Main workspace canvas */}
+      {/* Single unified ChatGPT-style conversation page */}
       <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
-        {/* Compact single-row top bar (56px, <= 15% mobile viewport cap) */}
-        <header className="shrink-0 h-14 px-3 sm:px-5 flex items-center justify-between gap-2 bg-[#060D1F]/90 backdrop-blur-md border-b border-white/6 pt-safe">
-          <div className="flex items-center gap-2 min-w-0">
+        <header
+          className="shrink-0 h-14 px-3 sm:px-5 flex items-center justify-between gap-2 backdrop-blur-md border-b border-[var(--border-subtle)] pt-safe"
+          style={{ backgroundColor: 'var(--bg-header)' }}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            {/* Mobile drawer button */}
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-200 hover:text-white hover:bg-white/6 transition-colors shrink-0"
-              aria-label="Ouvrir le menu"
+              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-strong)] hover:bg-[var(--hover-ghost)] transition-colors shrink-0"
+              aria-label="Ouvrir l’historique"
             >
               <Menu className="w-5 h-5" />
             </button>
 
-            <span className="font-display font-semibold text-sm sm:text-[15px] text-white truncate">
-              {activeView === 'video'
-                ? 'STUDIO VIDÉO'
-                : activeConversation
-                  ? activeConversation.title
-                  : 'BLANCH NET IA'}
+            {/* Desktop sidebar toggle (ChatGPT-style) */}
+            <button
+              type="button"
+              onClick={() => setDesktopSidebarVisible((v) => !v)}
+              className="hidden md:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-strong)] hover:bg-[var(--hover-ghost)] transition-colors shrink-0"
+              aria-label={desktopSidebarVisible ? 'Masquer la barre latérale' : 'Afficher la barre latérale'}
+              title={desktopSidebarVisible ? 'Masquer l’historique' : 'Afficher l’historique'}
+            >
+              <PanelLeft className="w-5 h-5" />
+            </button>
+
+            {/* Original BLANCH IA logo always visible at top (mobile + collapsed desktop sidebar) */}
+            <button
+              type="button"
+              onClick={handleNewConversation}
+              className={`${
+                desktopSidebarVisible ? 'flex md:hidden' : 'flex'
+              } items-center gap-2.5 min-w-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8]`}
+              aria-label="BLANCH IA — Nouvelle conversation"
+            >
+              <BrandMark size="sm" />
+              <span className="font-display font-bold text-sm sm:text-[15px] tracking-tight text-[var(--text-strong)] whitespace-nowrap shrink-0">
+                BLANCH IA
+              </span>
+            </button>
+
+            <span
+              className={`${
+                desktopSidebarVisible ? 'hidden md:inline' : activeConversation ? 'hidden sm:inline pl-2 border-l border-[var(--border-subtle)]' : 'hidden'
+              } text-xs sm:text-sm font-medium text-[var(--text-secondary)] truncate max-w-[260px] lg:max-w-[420px]`}
+            >
+              {activeConversation ? activeConversation.title : 'BLANCH IA'}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Quick tab switch visible on all screen sizes */}
+          <div className="flex items-center gap-1 shrink-0">
+            {/* Quick auto-read toggle */}
             <button
               type="button"
-              onClick={() => {
-                const next: AppView = activeView === 'video' ? 'chat' : 'video';
-                setActiveView(next);
-                if (next === 'video') {
-                  speechPlayer.stop();
-                  setSpeakingMessageId(null);
-                  setLoadingAudioId(null);
-                }
-              }}
-              className={`min-h-[40px] px-2.5 sm:px-3 flex items-center justify-center gap-1.5 rounded-xl text-[11px] sm:text-xs font-bold tracking-wide transition-colors whitespace-nowrap border ${
-                activeView === 'video'
-                  ? 'bg-[#2563EB] text-white border-[#38BDF8]/40'
-                  : 'bg-[#0E1B36] hover:bg-[#16294F] text-slate-100 border-[#38BDF8]/25'
+              onClick={() =>
+                handleUpdatePreferences({ autoReadAloud: !preferences.autoReadAloud })
+              }
+              className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
+                preferences.autoReadAloud
+                  ? 'bg-[var(--accent-tint)] text-[var(--text-accent)] border border-[var(--border-accent-strong)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-strong)] hover:bg-[var(--hover-ghost)] border border-transparent'
               }`}
-              aria-label={activeView === 'video' ? 'Retour à l’assistant' : 'Ouvrir STUDIO VIDÉO'}
+              aria-label={
+                preferences.autoReadAloud
+                  ? 'Désactiver la lecture automatique'
+                  : 'Activer la lecture automatique'
+              }
+              title={
+                preferences.autoReadAloud
+                  ? 'Lecture automatique activée'
+                  : 'Lecture automatique désactivée'
+              }
             >
-              {activeView === 'video' ? (
-                <>
-                  <MessageSquare className="w-4 h-4 shrink-0" />
-                  <span>Assistant</span>
-                </>
+              {preferences.autoReadAloud ? (
+                <Volume2 className="w-4 h-4" />
               ) : (
-                <>
-                  <Film className="w-4 h-4 text-[#38BDF8] shrink-0" />
-                  <span>STUDIO VIDÉO</span>
-                </>
+                <VolumeX className="w-4 h-4" />
               )}
             </button>
 
-            {activeView === 'chat' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleUpdatePreferences({ autoReadAloud: !preferences.autoReadAloud })
-                  }
-                  className={`min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
-                    preferences.autoReadAloud
-                      ? 'bg-[#2563EB]/25 text-[#7DD3FC] border border-[#38BDF8]/35'
-                      : 'text-slate-300 hover:text-white hover:bg-white/6 border border-transparent'
-                  }`}
-                  aria-label={
-                    preferences.autoReadAloud
-                      ? 'Désactiver la lecture automatique'
-                      : 'Activer la lecture automatique'
-                  }
-                  title={
-                    preferences.autoReadAloud
-                      ? 'Lecture automatique activée'
-                      : 'Lecture automatique désactivée'
-                  }
-                >
-                  {preferences.autoReadAloud ? (
-                    <Volume2 className="w-4 h-4" />
-                  ) : (
-                    <VolumeX className="w-4 h-4" />
-                  )}
-                  <span className="hidden lg:inline">Voix auto</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleNewConversation}
-                  className="min-h-[40px] min-w-[40px] px-2.5 sm:px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-[#0E1B36] hover:bg-[#16294F] border border-[#38BDF8]/25 text-white text-xs font-semibold transition-colors whitespace-nowrap"
-                  aria-label="Démarrer une nouvelle conversation"
-                >
-                  <Plus className="w-4 h-4 text-[#38BDF8] shrink-0" />
-                  <span className="hidden sm:inline">Nouvelle</span>
-                </button>
-              </>
-            )}
+            {/* New conversation icon button */}
+            <button
+              type="button"
+              onClick={handleNewConversation}
+              className="min-h-[40px] min-w-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-accent)] text-[var(--text-strong)] text-xs font-semibold transition-colors whitespace-nowrap"
+              aria-label="Nouvelle conversation"
+              title="Nouvelle conversation"
+            >
+              <Plus className="w-4 h-4 text-[var(--text-accent)] shrink-0" />
+              <span className="hidden sm:inline">Nouvelle</span>
+            </button>
           </div>
         </header>
 
-        {activeView === 'video' ? (
-          <VideoStudio defaultLanguage={preferences.preferredLanguage} />
-        ) : (
-          <>
-            {/* Dismissible inline error banner with one-tap Retry */}
-            {bannerError && (
-              <div className="shrink-0 px-3 sm:px-6 pt-3">
-                <div
-                  role="alert"
-                  className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 rounded-xl bg-rose-950/60 border border-rose-400/35 text-rose-100 text-xs sm:text-sm"
+        {/* Dismissible inline error banner with one-tap Retry */}
+        {bannerError && (
+          <div className="shrink-0 px-3 sm:px-6 pt-3">
+            <div
+              role="alert"
+              className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 rounded-xl text-xs sm:text-sm border"
+              style={{
+                backgroundColor: 'var(--bg-alert-error)',
+                borderColor: 'var(--border-alert-error)',
+                color: 'var(--text-alert-error)',
+              }}
+            >
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug">{bannerError}</span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {lastFailedRequest && !isStreaming && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const req = lastFailedRequest;
+                      setBannerError(null);
+                      setLastFailedRequest(null);
+                      void handleSendMessage(
+                        req.content,
+                        req.inputMethod,
+                        req.language,
+                        req.attachment
+                      );
+                    }}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    Réessayer
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBannerError(null);
+                    setLastFailedRequest(null);
+                  }}
+                  className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg hover:bg-rose-500/20 transition-colors shrink-0"
+                  aria-label="Fermer le message"
                 >
-                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
-                    <span className="leading-snug">{bannerError}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {lastFailedRequest && !isStreaming && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const req = lastFailedRequest;
-                          setBannerError(null);
-                          setLastFailedRequest(null);
-                          void handleSendMessage(req.content, req.inputMethod, req.language);
-                        }}
-                        className="min-h-[34px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors whitespace-nowrap"
-                      >
-                        Réessayer
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBannerError(null);
-                        setLastFailedRequest(null);
-                      }}
-                      className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-rose-200 hover:bg-rose-500/20 transition-colors shrink-0"
-                      aria-label="Fermer le message"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-            )}
-
-            {/* Messages or Welcome hero */}
-            {messages.length === 0 && !loadingMessages ? (
-              <WelcomeScreen
-                onSelectPrompt={(prompt, lang) => {
-                  void handleSendMessage(prompt, 'text', lang);
-                }}
-              />
-            ) : (
-              <div
-                ref={scrollAreaRef}
-                onScroll={handleScroll}
-                className="flex-1 overflow-y-auto scrollbar-midnight px-3 sm:px-6 py-5"
-              >
-                <div className="max-w-3xl mx-auto space-y-6 pb-4">
-                  {loadingMessages ? (
-                    <div className="space-y-4 py-6">
-                      <div className="h-14 w-2/3 ml-auto rounded-2xl bg-[#0D1A33] animate-pulse" />
-                      <div className="h-24 w-5/6 rounded-2xl bg-[#0D1A33] animate-pulse" />
-                    </div>
-                  ) : (
-                    messages.map((msg, idx) => (
-                      <ChatMessageItem
-                        key={msg.id}
-                        message={msg}
-                        isStreaming={
-                          isStreaming && idx === messages.length - 1 && msg.role === 'assistant'
-                        }
-                        isSpeaking={speakingMessageId === msg.id}
-                        isLoadingAudio={loadingAudioId === msg.id}
-                        onToggleSpeak={(m) => void handleToggleSpeak(m)}
-                      />
-                    ))
-                  )}
-                  <div ref={bottomAnchorRef} />
-                </div>
-              </div>
-            )}
-
-            {/* Bottom input dock */}
-            <ChatComposer
-              language={preferences.preferredLanguage}
-              onLanguageChange={(lang) => handleUpdatePreferences({ preferredLanguage: lang })}
-              isStreaming={isStreaming}
-              onSendMessage={(content, method) => void handleSendMessage(content, method)}
-              onStopStreaming={handleStopStreaming}
-              onVoiceError={(msg) => setBannerError(msg)}
-            />
-          </>
+            </div>
+          </div>
         )}
+
+        {/* Messages or Welcome screen */}
+        {messages.length === 0 && !loadingMessages ? (
+          <WelcomeScreen
+            theme={preferences.theme}
+            onSelectPrompt={(prompt, lang) => {
+              void handleSendMessage(prompt, 'text', lang);
+            }}
+          />
+        ) : (
+          <div
+            ref={scrollAreaRef}
+            onScroll={handleScroll}
+            className="flex-1 overflow-y-auto scrollbar-midnight px-3 sm:px-6 py-5"
+          >
+            <div className="max-w-3xl mx-auto space-y-6 pb-4">
+              {loadingMessages ? (
+                <div className="space-y-4 py-6">
+                  <div className="h-14 w-2/3 ml-auto rounded-2xl bg-[var(--bg-surface-elevated)] animate-pulse" />
+                  <div className="h-24 w-5/6 rounded-2xl bg-[var(--bg-surface-elevated)] animate-pulse" />
+                </div>
+              ) : (
+                messages.map((msg, idx) => (
+                  <ChatMessageItem
+                    key={msg.id}
+                    message={msg}
+                    isStreaming={
+                      isStreaming && idx === messages.length - 1 && msg.role === 'assistant'
+                    }
+                    isSpeaking={speakingMessageId === msg.id}
+                    isLoadingAudio={loadingAudioId === msg.id}
+                    onToggleSpeak={(m) => void handleToggleSpeak(m)}
+                    onUpdateCard={handleUpdateMessageCard}
+                  />
+                ))
+              )}
+              <div ref={bottomAnchorRef} />
+            </div>
+          </div>
+        )}
+
+        {/* Single unified bottom input dock */}
+        <ChatComposer
+          language={preferences.preferredLanguage}
+          onLanguageChange={(lang) => handleUpdatePreferences({ preferredLanguage: lang })}
+          isStreaming={isStreaming}
+          onSendMessage={(content, method, overrideLang, att) =>
+            void handleSendMessage(content, method, overrideLang, att)
+          }
+          onStopStreaming={handleStopStreaming}
+          onVoiceError={(msg) => setBannerError(msg)}
+        />
       </main>
     </div>
   );

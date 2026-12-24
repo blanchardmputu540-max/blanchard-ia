@@ -19,6 +19,7 @@ import type {
   ChatMessage,
   Conversation,
   InputMethod,
+  ThemeMode,
   UserPreferences,
   VoiceName,
 } from '../types';
@@ -31,10 +32,12 @@ const DEFAULT_PREFS: UserPreferences = {
   preferredLanguage: 'auto',
   autoReadAloud: false,
   voiceName: 'Kore',
+  theme: 'dark',
 };
 
 const VALID_LANGUAGES = new Set<AppLanguage>(['auto', 'fr', 'ln', 'kg']);
 const VALID_VOICES = new Set<VoiceName>(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+const VALID_THEMES = new Set<ThemeMode>(['dark', 'light']);
 
 function sanitizeId(id: string): string {
   const cleaned = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
@@ -77,6 +80,7 @@ export function loadLocalPreferences(): UserPreferences {
       autoReadAloud: Boolean(parsed.autoReadAloud),
       voiceName:
         parsed.voiceName && VALID_VOICES.has(parsed.voiceName) ? parsed.voiceName : 'Kore',
+      theme: parsed.theme && VALID_THEMES.has(parsed.theme) ? parsed.theme : 'dark',
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -130,7 +134,51 @@ export function loadLocalMessages(conversationId: string): ChatMessage[] {
 
 export function saveLocalMessages(conversationId: string, messages: ChatMessage[]): void {
   try {
-    localStorage.setItem(`${LOCAL_MSGS_PREFIX}${conversationId}`, JSON.stringify(messages.slice(-200)));
+    const compact = messages.slice(-200).map((m) => ({
+      ...m,
+      attachments: m.attachments?.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        name: a.name,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+      })),
+      inlineCard: m.inlineCard
+        ? {
+            kind: m.inlineCard.kind,
+            status: m.inlineCard.status,
+            title: m.inlineCard.title,
+            message: m.inlineCard.message,
+            aspectRatio: m.inlineCard.aspectRatio,
+            showFreeVideoLinks: m.inlineCard.showFreeVideoLinks,
+            promptEnglish: m.inlineCard.promptEnglish,
+            provider: m.inlineCard.provider,
+            originalPrompt: m.inlineCard.originalPrompt,
+            directUrl: m.inlineCard.directUrl,
+            errorCode: m.inlineCard.errorCode,
+            retryAfterSec: m.inlineCard.retryAfterSec,
+            generatedImageMime: m.inlineCard.generatedImageMime,
+            generatedImageUrl:
+              m.inlineCard.generatedImageUrl && m.inlineCard.generatedImageUrl.length <= 350_000
+                ? m.inlineCard.generatedImageUrl
+                : undefined,
+            brandName: m.inlineCard.brandName,
+            posterData: m.inlineCard.posterData,
+            svgMarkup:
+              m.inlineCard.svgMarkup && m.inlineCard.svgMarkup.length <= 60_000
+                ? m.inlineCard.svgMarkup
+                : undefined,
+            svgDataUrl:
+              m.inlineCard.svgDataUrl && m.inlineCard.svgDataUrl.length <= 90_000
+                ? m.inlineCard.svgDataUrl
+                : undefined,
+            videoMotionPreset: m.inlineCard.videoMotionPreset,
+            videoDurationSec: m.inlineCard.videoDurationSec,
+            videoOverlayText: m.inlineCard.videoOverlayText,
+          }
+        : undefined,
+    }));
+    localStorage.setItem(`${LOCAL_MSGS_PREFIX}${conversationId}`, JSON.stringify(compact));
   } catch {
     // Ignore storage quota errors
   }
@@ -156,10 +204,12 @@ export async function loadCloudPreferences(uid: string): Promise<UserPreferences
     const snap = await getDoc(doc(db, 'users', safeUid));
     if (!snap.exists()) return null;
     const data = snap.data();
+    const localTheme = loadLocalPreferences().theme;
     return {
       preferredLanguage: VALID_LANGUAGES.has(data.preferredLanguage) ? data.preferredLanguage : 'auto',
       autoReadAloud: Boolean(data.autoReadAloud),
       voiceName: VALID_VOICES.has(data.voiceName) ? data.voiceName : 'Kore',
+      theme: localTheme,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);

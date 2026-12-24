@@ -3,7 +3,26 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import {
+  ALLOWED_AUDIO_MIMES,
+  ALLOWED_GENRES,
+  ALLOWED_IMAGE_MIMES,
+  ALLOWED_LANGUAGES,
+  ALLOWED_SETTINGS,
+  ALLOWED_STYLES,
+  ALLOWED_VOICES,
+  TEXT_MODEL,
+  TRANSCRIBE_MODEL,
+  TTS_MODEL,
+  buildDiagnosticStatus,
+  cleanApiKey,
+  createGeminiClients,
+  detectAspectRatio,
+  executeBrainTurn,
+  fetchPollinationsImage,
+  isPlaceholderKey,
+  translateImagePromptToEnglish,
+} from './shared/aiBrain.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,34 +30,8 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Allowed values synced with blueprint schema
-const ALLOWED_LANGUAGES = new Set(['auto', 'fr', 'ln', 'kg']);
-const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
-const ALLOWED_AUDIO_MIMES = new Set([
-  'audio/webm',
-  'audio/mp4',
-  'audio/m4a',
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/ogg',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/aac',
-]);
-
 // Shared server-side Gemini clients (API key never leaves the server)
-const apiKey = process.env.GEMINI_API_KEY || '';
-const ai = new GoogleGenAI({
-  apiKey,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-// Dedicated v1beta client for Gemini transcription and TTS models
-const audioAi = new GoogleGenAI({
-  apiKey,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+const { ai, audioAi } = createGeminiClients(cleanApiKey(process.env.GEMINI_API_KEY));
 
 // Simple sliding-window in-memory rate limiter per IP
 interface RateBucket {
@@ -74,30 +67,6 @@ function getClientIp(req: Request): string {
     return forwarded.split(',')[0].trim().slice(0, 64) || 'unknown';
   }
   return (req.socket?.remoteAddress || 'unknown').slice(0, 64);
-}
-
-function buildSystemInstruction(language: string): string {
-  const langRule =
-    language === 'fr'
-      ? 'Langue imposée : réponds uniquement en français clair, naturel et professionnel.'
-      : language === 'ln'
-        ? 'Langue imposée : réponds en lingala naturel, clair, respectueux et facile à lire (lingala standard de Kinshasa / Brazzaville). Si un terme technique n’a pas d’équivalent courant, explique-le simplement entre parenthèses.'
-        : language === 'kg'
-          ? 'Langue imposée : réponds en kikongo (kituba / kikongo ya leta) naturel, clair et respectueux. Si un terme technique est complexe, explique-le brièvement entre parenthèses.'
-          : 'Détection automatique : détecte automatiquement la langue de l’utilisateur (français, lingala, kikongo ou autre) et réponds dans la même langue avec fluidité. Si l’utilisateur mélange français et lingala/kikongo, adapte-toi naturellement.';
-
-  return [
-    'Tu es BLANCH NET IA, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
-    'Ton créateur officiel est l’Ingénieur BLANCHARD MPUTU.',
-    'Si l’utilisateur te demande qui t’a créé ou conçu, réponds fièrement que tu as été créé par l’Ingénieur BLANCHARD MPUTU.',
-    'Tu comprends et parles couramment le français, le lingala et le kikongo.',
-    langRule,
-    'Règles de réponse :',
-    '- Donne des réponses précises, structurées et immédiatement utiles.',
-    '- Utilise Markdown proprement (listes courtes, gras léger, blocs de code si nécessaire) sans surcharger.',
-    '- Ne mentionne jamais de clé API, de configuration technique interne ni le nom brut d’un modèle sous-jacent.',
-    '- Sois concis mais complet pour que les réponses restent confortables à lire sur un téléphone Android et agréables à écouter à haute voix.',
-  ].join('\n');
 }
 
 function stripMarkdownForSpeech(text: string): string {
@@ -200,13 +169,13 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
   }
   return {
     status: 500,
-    message: 'Une erreur est survenue lors de la communication avec BLANCH NET IA. Veuillez réessayer.',
+    message: 'Une erreur est survenue lors de la communication avec BLANCH IA. Veuillez réessayer.',
   };
 }
 
 function ensureApiKey(res: Response): boolean {
-  const key = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim();
-  if (!key) {
+  const key = cleanApiKey(process.env.GEMINI_API_KEY);
+  if (!key || isPlaceholderKey(key)) {
     res.status(503).json({
       error:
         'Le service d’intelligence artificielle n’est pas encore configuré. Ajoutez GEMINI_API_KEY dans Settings > Secrets.',
@@ -220,7 +189,6 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Baseline security headers
 app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -231,11 +199,18 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 app.use(express.json({ limit: '8mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, configured: Boolean(process.env.GEMINI_API_KEY) });
+  const key = cleanApiKey(process.env.GEMINI_API_KEY);
+  res.json({ ok: true, configured: Boolean(key) && !isPlaceholderKey(key) });
+});
+
+app.get('/api/diagnostics', (_req: Request, res: Response) => {
+  res.json(buildDiagnosticStatus(process.env));
 });
 
 // -------------------------------------------------------------
-// POST /api/chat — Streaming SSE conversation powered by Gemini
+// POST /api/chat — Unified multimodal ChatGPT-style brain (SSE)
+// Uses Gemini native Function Calling to route image, edit, video,
+// music, translation, writing, vision, and FR/LN/KG chat automatically.
 // -------------------------------------------------------------
 app.post('/api/chat', async (req: Request, res: Response) => {
   if (!ensureApiKey(res)) return;
@@ -262,8 +237,12 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   }
 
   const trimmedMessages = rawMessages.slice(-24);
+  type ContentPart =
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mime_type: string }
+    | { type: 'document'; data: string; mime_type: string };
   const inputSteps: Array<
-    | { type: 'user_input'; content: Array<{ type: 'text'; text: string }> }
+    | { type: 'user_input'; content: ContentPart[] }
     | { type: 'model_output'; content: Array<{ type: 'text'; text: string }> }
   > = [];
 
@@ -294,11 +273,61 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
   }
 
-  // Last message must be from the user
   if (inputSteps[inputSteps.length - 1].type !== 'user_input') {
     res.status(400).json({ error: 'Le dernier message doit provenir de l’utilisateur.' });
     return;
   }
+
+  const lastStep = inputSteps[inputSteps.length - 1];
+  const lastParts: ContentPart[] = lastStep.type === 'user_input' ? lastStep.content : [];
+
+  let hasImageAttachment = false;
+  const rawAttachment = body.attachment;
+  if (rawAttachment && typeof rawAttachment === 'object' && !Array.isArray(rawAttachment)) {
+    const att = rawAttachment as Record<string, unknown>;
+    if (att.kind === 'image') {
+      const mimeType = typeof att.mimeType === 'string' ? att.mimeType.split(';')[0].trim().toLowerCase() : '';
+      const dataBase64 = typeof att.dataBase64 === 'string' ? att.dataBase64.trim() : '';
+      if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+        res.status(400).json({ error: 'Format d’image non pris en charge (utilisez JPG, PNG ou WebP).' });
+        return;
+      }
+      if (!dataBase64 || dataBase64.length > 6_000_000) {
+        res.status(400).json({ error: 'Image trop volumineuse (maximum ~4 Mo).' });
+        return;
+      }
+      hasImageAttachment = true;
+      lastStep.content = [
+        { type: 'image', data: dataBase64, mime_type: mimeType },
+        ...lastParts,
+      ];
+    } else if (att.kind === 'pdf') {
+      const dataBase64 = typeof att.dataBase64 === 'string' ? att.dataBase64.trim() : '';
+      if (!dataBase64 || dataBase64.length > 5_800_000) {
+        res.status(400).json({ error: 'Document PDF trop volumineux (maximum 4 Mo).' });
+        return;
+      }
+      lastStep.content = [
+        { type: 'document', data: dataBase64, mime_type: 'application/pdf' },
+        ...lastParts,
+      ];
+    } else if (att.kind === 'file') {
+      const fileName = typeof att.name === 'string' ? att.name.slice(0, 120) : 'fichier.txt';
+      const fileText = typeof att.textContent === 'string' ? att.textContent.slice(0, 24_000) : '';
+      if (fileText.trim()) {
+        const firstText = lastParts.find(
+          (c): c is { type: 'text'; text: string } => c.type === 'text'
+        );
+        if (firstText) {
+          firstText.text = `${firstText.text}\n\n[Contenu du fichier joint « ${fileName} »]\n${fileText}`;
+        }
+      }
+    }
+  }
+
+  const finalParts: ContentPart[] = lastStep.type === 'user_input' ? lastStep.content : [];
+  const lastUserText =
+    finalParts.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text ?? '';
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -319,7 +348,6 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
   };
 
-  // Emit an initial event immediately so proxies flush the SSE stream right away
   sendEvent({ type: 'start' });
 
   const keepAliveTimer = setInterval(() => {
@@ -333,7 +361,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     timedOut = true;
     sendEvent({
       type: 'error',
-      message: 'Le délai d’attente de BLANCHARD AI a été dépassé. Veuillez réessayer.',
+      message: 'Le délai d’attente de BLANCH IA a été dépassé. Veuillez réessayer.',
     });
     if (!res.writableEnded) {
       res.end();
@@ -341,31 +369,25 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   }, 75_000);
 
   try {
-    const stream = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input:
-        inputSteps.length === 1
-          ? inputSteps[0].content[0].text
-          : inputSteps,
-      system_instruction: buildSystemInstruction(language),
-      stream: true,
-      store: false,
-    });
+    const hasBinaryAttachment =
+      hasImageAttachment ||
+      (lastStep.type === 'user_input' && lastStep.content.some((c) => c.type === 'document'));
+    const requestInput =
+      inputSteps.length === 1 && !hasBinaryAttachment
+        ? (inputSteps[0].content[0] as { type: 'text'; text: string }).text
+        : inputSteps.length === 1 && hasBinaryAttachment
+          ? inputSteps[0].content
+          : inputSteps;
 
-    let emittedAny = false;
-    for await (const event of stream) {
-      if (closed || timedOut) break;
-      if (
-        event.event_type === 'step.delta' &&
-        event.delta &&
-        event.delta.type === 'text' &&
-        typeof event.delta.text === 'string' &&
-        event.delta.text.length > 0
-      ) {
-        emittedAny = true;
-        sendEvent({ type: 'delta', text: event.delta.text });
-      }
-    }
+    const { emittedAny } = await executeBrainTurn({
+      ai,
+      requestInput,
+      lastUserText,
+      language,
+      hasImageAttachment,
+      isAborted: () => closed || timedOut,
+      sendEvent,
+    });
 
     if (!closed && !timedOut) {
       if (!emittedAny) {
@@ -439,13 +461,9 @@ app.post('/api/transcribe', async (req: Request, res: Response) => {
 
   try {
     const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.5-transcribe',
+      model: TRANSCRIBE_MODEL,
       input: [
-        {
-          type: 'audio',
-          data: audioBase64,
-          mime_type: rawMime,
-        },
+        { type: 'audio', data: audioBase64, mime_type: rawMime },
         {
           type: 'text',
           text: `Transcris fidèlement cet audio mot pour mot, sans commentaire ni guillemets. ${langHint}`,
@@ -512,17 +530,12 @@ app.post('/api/tts', async (req: Request, res: Response) => {
 
   try {
     const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
+      model: TTS_MODEL,
       input: [
         {
           type: 'text',
           text: cleanText,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: styleHint,
-            },
-          ],
+          annotations: [{ type: 'speech_metadata', style: styleHint }],
         },
       ],
       response_format: { type: 'audio' },
@@ -556,12 +569,7 @@ app.post('/api/tts', async (req: Request, res: Response) => {
 
 // -------------------------------------------------------------
 // POST /api/video/translate — Translate FR / LN / KG prompt to English
-// with African scene / motion direction enrichment (free Gemini route)
 // -------------------------------------------------------------
-const ALLOWED_SETTINGS = new Set(['village', 'marche', 'ville', 'ecole', 'eglise', 'famille']);
-const ALLOWED_GENRES = new Set(['dramatique', 'comique', 'romantique', 'educative']);
-const ALLOWED_STYLES = new Set(['realistic', '3d']);
-
 app.post('/api/video/translate', async (req: Request, res: Response) => {
   if (!ensureApiKey(res)) return;
 
@@ -623,19 +631,13 @@ app.post('/api/video/translate', async (req: Request, res: Response) => {
       `Visual style: ${rawStyle === '3d' ? 'polished modern 3D animated film style with expressive characters' : 'ultra-realistic cinematic live-action photography with natural skin tones and lighting'}`
     );
   }
-  if (rawSetting) {
-    contextLines.push(`African setting: ${rawSetting}`);
-  }
-  if (rawGenre) {
-    contextLines.push(`Tone / genre: ${rawGenre}`);
-  }
-  if (rawCharacters) {
-    contextLines.push(`Characters detail: ${rawCharacters}`);
-  }
+  if (rawSetting) contextLines.push(`African setting: ${rawSetting}`);
+  if (rawGenre) contextLines.push(`Tone / genre: ${rawGenre}`);
+  if (rawCharacters) contextLines.push(`Characters detail: ${rawCharacters}`);
 
   try {
     const interaction = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
+      model: TEXT_MODEL,
       system_instruction: [
         'You are a professional cinematographer and multilingual translator specializing in French, Lingala, Kikongo, and English.',
         'Translate and refine the user’s description faithfully into a vivid, concise, high-impact English prompt ready to paste into free AI video generators (PixVerse, Kling AI, Hailuo AI, Luma Dream Machine).',
@@ -657,10 +659,7 @@ app.post('/api/video/translate', async (req: Request, res: Response) => {
       return;
     }
 
-    res.json({
-      englishPrompt,
-      sourceLanguage: language,
-    });
+    res.json({ englishPrompt, sourceLanguage: language });
   } catch (error) {
     console.error('Video translate error:', error instanceof Error ? error.message : String(error));
     const mapped = mapGeminiError(error);
@@ -669,7 +668,7 @@ app.post('/api/video/translate', async (req: Request, res: Response) => {
 });
 
 // -------------------------------------------------------------
-// GET /api/video/status — Honest connection status for free video engine
+// GET /api/video/status & POST /api/video/generate (honest status)
 // -------------------------------------------------------------
 app.get('/api/video/status', (_req: Request, res: Response) => {
   res.json({
@@ -679,9 +678,6 @@ app.get('/api/video/status', (_req: Request, res: Response) => {
   });
 });
 
-// -------------------------------------------------------------
-// POST /api/video/generate — Validates request, never fakes video output
-// -------------------------------------------------------------
 app.post('/api/video/generate', (req: Request, res: Response) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(`video_generate:${ip}`, 20)) {
@@ -717,7 +713,68 @@ app.post('/api/video/generate', (req: Request, res: Response) => {
     aspectRatio,
     error: 'Service vidéo non connecté',
     detail:
-      'Aucun moteur de génération vidéo IA gratuit n’est actuellement connecté à l’API serveur (sans carte bancaire). Aucune vidéo n’est simulée. Vous pouvez utiliser les moteurs externes gratuits ci-dessous ou le Montage gratuit.',
+      'Aucun moteur de génération vidéo IA gratuit n’est actuellement connecté à l’API serveur (sans carte bancaire). Aucune vidéo n’est simulée.',
+  });
+});
+
+// -------------------------------------------------------------
+// POST /api/image/generate — Direct real image generation (Pollinations sana)
+// -------------------------------------------------------------
+app.post('/api/image/generate', async (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`image_gen:${ip}`, 15)) {
+    res.status(429).json({
+      errorCode: 'RATE_LIMIT',
+      error: 'Trop de demandes d’images. Patientez une minute.',
+    });
+    return;
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ error: 'Requête invalide.' });
+    return;
+  }
+
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const suppliedEnglish = typeof body.promptEnglish === 'string' ? body.promptEnglish.trim() : '';
+  if (!rawPrompt && !suppliedEnglish) {
+    res.status(400).json({ error: 'Veuillez décrire l’image à créer.' });
+    return;
+  }
+  if (rawPrompt.length > 2500 || suppliedEnglish.length > 1000) {
+    res.status(400).json({ error: 'Description trop longue.' });
+    return;
+  }
+
+  const aspectRatio: '9:16' | '16:9' | '1:1' =
+    body.aspectRatio === '9:16' || body.aspectRatio === '16:9' || body.aspectRatio === '1:1'
+      ? body.aspectRatio
+      : detectAspectRatio(rawPrompt, '1:1');
+
+  const promptEnglish = suppliedEnglish || (await translateImagePromptToEnglish(rawPrompt));
+  const gen = await fetchPollinationsImage(promptEnglish, aspectRatio);
+
+  if (!gen.ok || !gen.base64) {
+    res.status(gen.errorCode === 'FREE_LIMIT' ? 429 : 502).json({
+      ok: false,
+      errorCode: gen.errorCode,
+      error: gen.error || 'Échec de la génération d’image.',
+      retryAfterSec: gen.retryAfterSec,
+      promptEnglish,
+      directUrl: gen.directUrl,
+    });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    imageUrl: `data:${gen.mimeType || 'image/jpeg'};base64,${gen.base64}`,
+    mimeType: gen.mimeType || 'image/jpeg',
+    promptEnglish,
+    provider: gen.provider || 'Pollinations',
+    aspectRatio,
+    directUrl: gen.directUrl,
   });
 });
 

@@ -1,78 +1,54 @@
-import { useState } from 'react';
-import { ArrowUpRight } from 'lucide-react';
 import { BrandMark } from './BrandMark';
-import { SUGGESTED_PROMPTS, type AppLanguage } from '../types';
+import { SUGGESTED_PROMPTS, type AppLanguage, type ThemeMode } from '../types';
 
 interface WelcomeScreenProps {
+  theme: ThemeMode;
   onSelectPrompt: (prompt: string, language: AppLanguage) => void;
 }
 
 const HERO_BACKDROP = '/src/assets/images/hero_midnight_mesh_1798055997530.jpg';
 
-export function WelcomeScreen({ onSelectPrompt }: WelcomeScreenProps) {
-  const [bgError, setBgError] = useState(false);
-
+export function WelcomeScreen({ theme, onSelectPrompt }: WelcomeScreenProps) {
   return (
-    <div className="relative flex-1 flex flex-col items-center justify-center px-5 py-10 md:px-10 overflow-hidden">
-      {/* Subtle architectural midnight backdrop */}
-      {!bgError && (
+    <div className="relative flex-1 flex flex-col items-center justify-center px-5 py-6 sm:px-8 overflow-y-auto scrollbar-midnight">
+      {theme === 'dark' && (
         <>
           <img
             src={HERO_BACKDROP}
             alt=""
             aria-hidden="true"
             referrerPolicy="no-referrer"
-            onError={() => setBgError(true)}
-            className="absolute inset-0 w-full h-full object-cover opacity-35 pointer-events-none select-none"
+            className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none select-none"
           />
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-b from-[#060D1F]/80 via-[#060D1F]/65 to-[#060D1F] pointer-events-none"
+            className="absolute inset-0 pointer-events-none"
+            style={{ background: 'var(--bg-hero-overlay)' }}
           />
         </>
       )}
 
       <div className="relative z-10 w-full max-w-2xl mx-auto flex flex-col items-center text-center">
-        <BrandMark size="lg" className="mb-5" />
+        <BrandMark size="lg" className="mb-4" />
 
-        <h1 className="font-display font-bold text-white tracking-tight text-[clamp(1.75rem,3.6vw,2.75rem)] leading-[1.12] [text-wrap:balance] mb-3">
-          BLANCH NET IA
+        <h1 className="font-display font-bold text-[var(--text-strong)] tracking-tight text-[clamp(1.5rem,3.4vw,2.2rem)] leading-tight mb-2">
+          Comment puis-je vous aider ?
         </h1>
 
-        <p className="text-sm sm:text-base text-slate-300 max-w-md leading-relaxed mb-2">
-          Votre assistant intelligent prêt à vous répondre par texte et par voix.
+        <p className="text-xs sm:text-sm text-[var(--text-muted)] max-w-md leading-relaxed mb-7">
+          BLANCH IA · Français, Lingala &amp; Kikongo · Créé par Ingénieur BLANCHARD MPUTU
         </p>
 
-        <div className="flex items-center justify-center gap-2 text-xs text-[#7DD3FC] font-medium mb-2">
-          <span>Français</span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span>Lingala</span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span>Kikongo</span>
-        </div>
-
-        <p className="text-xs text-slate-400 mb-9">
-          Créé par <span className="text-slate-200 font-semibold">Ingénieur BLANCHARD MPUTU</span>
-        </p>
-
-        {/* Suggested starter prompts */}
-        <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+        {/* Minimal ChatGPT-style quick prompts — no dashboard cards */}
+        <div className="w-full max-w-xl flex flex-wrap items-center justify-center gap-2">
           {SUGGESTED_PROMPTS.map((item) => (
             <button
               key={item.title}
               type="button"
               onClick={() => onSelectPrompt(item.prompt, item.language)}
-              className="group min-h-[76px] p-4 rounded-2xl bg-[#0A1429]/85 hover:bg-[#0E1B36] border border-[#38BDF8]/15 hover:border-[#38BDF8]/40 transition-all text-left flex flex-col justify-between gap-2 backdrop-blur-sm"
+              className="min-h-[40px] px-3.5 py-2 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] hover:border-[var(--border-accent)] text-xs sm:text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-strong)] transition-colors text-left"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[#38BDF8]">
-                  {item.languageLabel}
-                </span>
-                <ArrowUpRight className="w-4 h-4 text-slate-500 group-hover:text-[#38BDF8] transition-colors shrink-0" />
-              </div>
-              <p className="text-sm font-medium text-white leading-snug">
-                {item.title}
-              </p>
+              {item.title}
             </button>
           ))}
         </div>
