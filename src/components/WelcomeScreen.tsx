@@ -36,7 +36,7 @@ export function WelcomeScreen({ onSelectPrompt }: WelcomeScreenProps) {
         <BrandMark size="lg" className="mb-5" />
 
         <h1 className="font-display font-bold text-white tracking-tight text-[clamp(1.75rem,3.6vw,2.75rem)] leading-[1.12] [text-wrap:balance] mb-3">
-          BLANCHARD AI
+          BLANCH NET IA
         </h1>
 
         <p className="text-sm sm:text-base text-slate-300 max-w-md leading-relaxed mb-2">

@@ -32,7 +32,7 @@ export function BrandMark({ size = 'md', className = '' }: BrandMarkProps) {
   return (
     <img
       src={EMBLEM_URL}
-      alt="BLANCHARD AI"
+      alt="BLANCH NET IA"
       referrerPolicy="no-referrer"
       onError={() => setImgError(true)}
       className={`${SIZE_CLASSES[size]} ${className} object-cover border border-[#38BDF8]/30 shrink-0 glow-blue`}

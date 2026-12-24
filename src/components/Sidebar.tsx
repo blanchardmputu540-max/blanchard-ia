@@ -124,7 +124,7 @@ export function Sidebar({
           >
             <BrandMark size="sm" />
             <span className="font-display font-bold text-[15px] tracking-tight text-white whitespace-nowrap truncate">
-              BLANCHARD AI
+              BLANCH NET IA
             </span>
           </button>
 
@@ -141,7 +141,7 @@ export function Sidebar({
         {/* Workspace switcher: Assistant IA / Studio vidéo */}
         <div className="px-4 pt-3.5 pb-1">
           <nav
-            aria-label="Modules BLANCHARD AI"
+            aria-label="Modules BLANCH NET IA"
             className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0D1A33] border border-white/6"
           >
             <button

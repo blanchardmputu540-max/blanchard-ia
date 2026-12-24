@@ -48,6 +48,15 @@ export function ChatComposer({
     };
   }, []);
 
+  // Safety watchdog so transcription can never permanently lock the send button
+  useEffect(() => {
+    if (!isTranscribing) return;
+    const watchdog = window.setTimeout(() => {
+      setIsTranscribing(false);
+    }, 40_000);
+    return () => window.clearTimeout(watchdog);
+  }, [isTranscribing]);
+
   const stopTimer = () => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
@@ -296,7 +305,7 @@ export function ChatComposer({
                     ? 'Koma motuna na yo awa...'
                     : language === 'kg'
                       ? 'Sonika kiuvu na nge awa...'
-                      : 'Écrivez votre question à BLANCHARD AI...'
+                      : 'Écrivez votre question à BLANCH NET IA...'
               }
               className="flex-1 min-h-[44px] max-h-[152px] py-2.5 px-1.5 bg-transparent text-[15px] text-white placeholder:text-slate-400 resize-none focus:outline-none leading-relaxed scrollbar-midnight"
               aria-label="Zone de saisie de la question"

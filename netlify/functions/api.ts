@@ -2,8 +2,9 @@ import { GoogleGenAI } from '@google/genai';
 
 /**
  * Fonction Netlify v2 (Web Standard Request/Response) pour BLANCHARD AI.
- * Reproduit fidèlement toutes les routes /api/* de server.ts avec streaming SSE,
- * validation stricte des entrées et conservation sécurisée de GEMINI_API_KEY côté serveur.
+ * Gère toutes les routes /api/* avec streaming SSE, validation stricte des entrées,
+ * extraction précise des erreurs Gemini (status + body JSON) et conservation
+ * sécurisée de GEMINI_API_KEY côté serveur uniquement.
  */
 
 export const config = {
@@ -26,6 +27,10 @@ const ALLOWED_AUDIO_MIMES = new Set([
 const ALLOWED_SETTINGS = new Set(['village', 'marche', 'ville', 'ecole', 'eglise', 'famille']);
 const ALLOWED_GENRES = new Set(['dramatique', 'comique', 'romantique', 'educative']);
 const ALLOWED_STYLES = new Set(['realistic', '3d']);
+
+const TEXT_MODEL = 'gemini-3.5-flash-lite';
+const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -62,27 +67,56 @@ function jsonResponse(payload: Record<string, unknown>, status = 200): Response 
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
       ...SECURITY_HEADERS,
     },
   });
 }
 
 function getApiKey(): string {
-  return process.env.GEMINI_API_KEY || '';
+  const raw = process.env.GEMINI_API_KEY || '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function isPlaceholderKey(key: string): boolean {
+  if (!key) return true;
+  const upper = key.toUpperCase();
+  return (
+    upper.startsWith('YOUR_') ||
+    upper.startsWith('MY_') ||
+    upper === 'UNDEFINED' ||
+    upper === 'NULL' ||
+    upper === 'REPLACE_ME'
+  );
 }
 
 function createClients(apiKey: string) {
-  const ai = new GoogleGenAI({ apiKey });
-  const audioAi = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-  return { ai, audioAi };
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  return { ai, audioAi: ai };
 }
 
 function ensureApiKey(): Response | null {
-  if (!getApiKey()) {
+  const key = getApiKey();
+  if (!key) {
     return jsonResponse(
       {
+        code: 'MISSING_API_KEY',
         error:
-          'Le service d’intelligence artificielle n’est pas encore configuré. Ajoutez GEMINI_API_KEY dans les variables d’environnement Netlify.',
+          'La clé GEMINI_API_KEY est absente. Ajoutez-la dans Netlify > Site configuration > Environment variables puis redéployez le site.',
+      },
+      503
+    );
+  }
+  if (isPlaceholderKey(key)) {
+    return jsonResponse(
+      {
+        code: 'PLACEHOLDER_API_KEY',
+        error:
+          'La variable GEMINI_API_KEY contient encore une valeur d’exemple. Remplacez-la par votre vraie clé Google Gemini dans Netlify puis redéployez.',
       },
       503
     );
@@ -101,7 +135,7 @@ function buildSystemInstruction(language: string): string {
           : 'Détection automatique : détecte automatiquement la langue de l’utilisateur (français, lingala, kikongo ou autre) et réponds dans la même langue avec fluidité. Si l’utilisateur mélange français et lingala/kikongo, adapte-toi naturellement.';
 
   return [
-    'Tu es BLANCHARD AI, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
+    'Tu es BLANCH NET IA, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
     'Ton créateur officiel est l’Ingénieur BLANCHARD MPUTU.',
     'Si l’utilisateur te demande qui t’a créé ou conçu, réponds fièrement que tu as été créé par l’Ingénieur BLANCHARD MPUTU.',
     'Tu comprends et parles couramment le français, le lingala et le kikongo.',
@@ -126,32 +160,196 @@ function stripMarkdownForSpeech(text: string): string {
     .trim();
 }
 
-function mapGeminiError(error: unknown): { status: number; message: string } {
-  const raw = error instanceof Error ? error.message : String(error);
-  const lower = raw.toLowerCase();
+function sanitizeLogText(text: string): string {
+  return text
+    .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/(key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .slice(0, 320);
+}
 
+interface ParsedUpstreamError {
+  httpStatus: number;
+  errorName: string;
+  apiStatus: string;
+  reason: string;
+  upstreamMessage: string;
+}
+
+function extractGeminiErrorDetails(error: unknown): ParsedUpstreamError {
+  const rec = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
+  const errorName = typeof rec.name === 'string' ? rec.name : 'UnknownError';
+  const httpStatus =
+    typeof rec.status === 'number'
+      ? rec.status
+      : typeof rec.statusCode === 'number'
+        ? rec.statusCode
+        : 0;
+
+  let apiStatus = '';
+  let reason = '';
+  let upstreamMessage = error instanceof Error ? error.message : String(error);
+
+  const cause = rec.cause && typeof rec.cause === 'object' ? (rec.cause as Record<string, unknown>) : null;
+  if (cause && typeof cause.code === 'string') {
+    reason = cause.code;
+  }
+
+  const parseErrorObject = (parsed: unknown) => {
+    const first = Array.isArray(parsed) ? parsed[0] : parsed;
+    const errObj =
+      first && typeof first === 'object' && 'error' in first
+        ? (first as { error?: Record<string, unknown> }).error
+        : first && typeof first === 'object'
+          ? (first as Record<string, unknown>)
+          : null;
+    if (errObj) {
+      if (typeof errObj.status === 'string') apiStatus = errObj.status;
+      if (typeof errObj.message === 'string') upstreamMessage = errObj.message;
+      const details = errObj.details;
+      if (Array.isArray(details)) {
+        for (const d of details) {
+          if (d && typeof d === 'object' && 'reason' in d && typeof d.reason === 'string') {
+            reason = d.reason;
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  if (typeof rec.body === 'string' && rec.body.trim()) {
+    try {
+      parseErrorObject(JSON.parse(rec.body));
+    } catch {
+      // body non JSON — on conserve le message existant
+    }
+  } else if (rec.body && typeof rec.body === 'object') {
+    parseErrorObject(rec.body);
+  } else if (rec.error && typeof rec.error === 'object') {
+    parseErrorObject(rec.error);
+  }
+
+  return {
+    httpStatus,
+    errorName,
+    apiStatus,
+    reason,
+    upstreamMessage: sanitizeLogText(upstreamMessage),
+  };
+}
+
+function mapGeminiError(
+  error: unknown,
+  route: string
+): { status: number; code: string; message: string } {
+  const details = extractGeminiErrorDetails(error);
+  const combined = `${details.errorName} ${details.apiStatus} ${details.reason} ${details.upstreamMessage}`.toLowerCase();
+
+  console.error(
+    `[BLANCHARD AI][${route}]`,
+    JSON.stringify({
+      httpStatus: details.httpStatus,
+      errorName: details.errorName,
+      apiStatus: details.apiStatus,
+      reason: details.reason,
+      message: details.upstreamMessage,
+    })
+  );
+
+  // Clé API invalide, absente, refusée ou restreinte par domaine/IP
   if (
-    lower.includes('api_key_invalid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403') ||
-    lower.includes('api key')
+    details.reason === 'API_KEY_INVALID' ||
+    details.reason === 'API_KEY_HTTP_REFERRER_BLOCKED' ||
+    details.reason === 'API_KEY_SERVICE_BLOCKED' ||
+    details.apiStatus === 'UNAUTHENTICATED' ||
+    details.apiStatus === 'PERMISSION_DENIED' ||
+    details.httpStatus === 401 ||
+    details.httpStatus === 403 ||
+    combined.includes('api_key_invalid') ||
+    combined.includes('api key not valid') ||
+    combined.includes('permission_denied') ||
+    combined.includes('unauthenticated')
   ) {
     return {
       status: 502,
+      code: details.reason || 'API_KEY_INVALID',
       message:
-        'La clé API Gemini configurée semble invalide ou absente. Vérifiez GEMINI_API_KEY dans les paramètres Netlify.',
+        'La clé API Gemini configurée sur Netlify est invalide ou restreinte. Vérifiez GEMINI_API_KEY (sans guillemets ni espaces, et sans restriction de domaine HTTP) dans Netlify puis redéployez.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+
+  // Quota ou limite atteinte
+  if (
+    details.httpStatus === 429 ||
+    details.apiStatus === 'RESOURCE_EXHAUSTED' ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota')
+  ) {
     return {
       status: 429,
+      code: 'RESOURCE_EXHAUSTED',
       message:
-        'La limite temporaire de requêtes est atteinte. Patientez quelques instants avant de réessayer.',
+        'La limite temporaire de requêtes Gemini est atteinte. Patientez quelques instants avant de réessayer.',
     };
   }
+
+  // Modèle ou endpoint introuvable
+  if (
+    details.httpStatus === 404 ||
+    details.apiStatus === 'NOT_FOUND' ||
+    combined.includes('not_found') ||
+    combined.includes('not found')
+  ) {
+    return {
+      status: 502,
+      code: 'MODEL_NOT_FOUND',
+      message:
+        'Le modèle ou le service Gemini demandé n’est pas disponible pour cette clé API. Vérifiez que votre clé provient bien de Google AI Studio et que le déploiement est à jour.',
+    };
+  }
+
+  // Erreur de délai d’attente ou réseau
+  if (
+    details.httpStatus === 408 ||
+    details.httpStatus === 504 ||
+    combined.includes('fetch failed') ||
+    combined.includes('etimedout') ||
+    combined.includes('enotfound') ||
+    combined.includes('aborted') ||
+    combined.includes('timeout')
+  ) {
+    return {
+      status: 504,
+      code: 'NETWORK_ERROR',
+      message:
+        'La connexion entre Netlify et Gemini a expiré ou a été interrompue. Veuillez réessayer dans quelques secondes.',
+    };
+  }
+
+  // Requête rejetée par Gemini (400 hors clé invalide)
+  if (details.httpStatus === 400 || details.apiStatus === 'INVALID_ARGUMENT') {
+    return {
+      status: 400,
+      code: details.reason || 'INVALID_ARGUMENT',
+      message:
+        'La requête envoyée au moteur IA n’a pas été acceptée. Reformulez votre question et réessayez.',
+    };
+  }
+
+  // Indisponibilité temporaire Gemini (503 / 500 côté Google)
+  if (details.httpStatus >= 500 || details.apiStatus === 'UNAVAILABLE' || details.apiStatus === 'INTERNAL') {
+    return {
+      status: 502,
+      code: details.apiStatus || `UPSTREAM_${details.httpStatus || 500}`,
+      message:
+        'Le service Google Gemini est temporairement indisponible. Patientez un instant et réessayez.',
+    };
+  }
+
   return {
     status: 500,
-    message: 'Une erreur est survenue lors de la communication avec BLANCHARD AI. Veuillez réessayer.',
+    code: details.reason || details.errorName || 'UPSTREAM_ERROR',
+    message: `Une erreur est survenue lors de la communication avec BLANCH NET IA (${details.reason || details.errorName}). Veuillez réessayer.`,
   };
 }
 
@@ -159,7 +357,9 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown> | nul
   try {
     const contentLength = Number(req.headers.get('content-length') || '0');
     if (contentLength > 8_500_000) return null;
-    const data: unknown = await req.json();
+    const rawText = await req.text();
+    if (!rawText || rawText.length > 8_500_000) return null;
+    const data: unknown = JSON.parse(rawText);
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     return data as Record<string, unknown>;
   } catch {
@@ -241,16 +441,19 @@ async function handleChat(req: Request): Promise<Response> {
 
       sendEvent({ type: 'start' });
 
+      const requestInput = inputSteps.length === 1 ? inputSteps[0].content[0].text : inputSteps;
+      const systemInstruction = buildSystemInstruction(language);
+
+      let emittedAny = false;
       try {
         const geminiStream = await ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
-          input: inputSteps.length === 1 ? inputSteps[0].content[0].text : inputSteps,
-          system_instruction: buildSystemInstruction(language),
+          model: TEXT_MODEL,
+          input: requestInput,
+          system_instruction: systemInstruction,
           stream: true,
           store: false,
         });
 
-        let emittedAny = false;
         for await (const event of geminiStream) {
           if (
             event.event_type === 'step.delta' &&
@@ -265,17 +468,70 @@ async function handleChat(req: Request): Promise<Response> {
         }
 
         if (!emittedAny) {
+          // Fallback non-streaming si le flux n'a émis aucun fragment
+          const fallback = await ai.interactions.create({
+            model: TEXT_MODEL,
+            input: requestInput,
+            system_instruction: systemInstruction,
+            store: false,
+          });
+          const text = (fallback.output_text ?? '').trim();
+          if (text) {
+            emittedAny = true;
+            sendEvent({ type: 'delta', text });
+          }
+        }
+
+        if (!emittedAny) {
           sendEvent({
             type: 'error',
+            code: 'EMPTY_RESPONSE',
             message: 'Aucune réponse n’a été générée. Veuillez reformuler votre question.',
           });
         } else {
           sendEvent({ type: 'done' });
         }
-      } catch (error) {
-        console.error('Gemini chat error:', error instanceof Error ? error.message : String(error));
-        const mapped = mapGeminiError(error);
-        sendEvent({ type: 'error', message: mapped.message });
+      } catch (streamError) {
+        // Si aucun fragment n'a été émis et que ce n'est pas une erreur définitive de clé/quota/400/404,
+        // tenter un appel direct sans streaming avant de remonter l'erreur réelle.
+        const initialDetails = extractGeminiErrorDetails(streamError);
+        const isDefinitiveError =
+          initialDetails.httpStatus === 400 ||
+          initialDetails.httpStatus === 401 ||
+          initialDetails.httpStatus === 403 ||
+          initialDetails.httpStatus === 404 ||
+          initialDetails.httpStatus === 429 ||
+          initialDetails.reason === 'API_KEY_INVALID' ||
+          initialDetails.reason === 'API_KEY_HTTP_REFERRER_BLOCKED' ||
+          initialDetails.reason === 'API_KEY_SERVICE_BLOCKED' ||
+          initialDetails.apiStatus === 'UNAUTHENTICATED' ||
+          initialDetails.apiStatus === 'PERMISSION_DENIED' ||
+          initialDetails.apiStatus === 'RESOURCE_EXHAUSTED';
+
+        if (!emittedAny && !isDefinitiveError) {
+          try {
+            const fallback = await ai.interactions.create({
+              model: TEXT_MODEL,
+              input: requestInput,
+              system_instruction: systemInstruction,
+              store: false,
+            });
+            const text = (fallback.output_text ?? '').trim();
+            if (text) {
+              emittedAny = true;
+              sendEvent({ type: 'delta', text });
+              sendEvent({ type: 'done' });
+              return;
+            }
+          } catch (fallbackError) {
+            const mappedFallback = mapGeminiError(fallbackError, 'chat:fallback');
+            sendEvent({ type: 'error', code: mappedFallback.code, message: mappedFallback.message });
+            return;
+          }
+        }
+
+        const mapped = mapGeminiError(streamError, 'chat');
+        sendEvent({ type: 'error', code: mapped.code, message: mapped.message });
       } finally {
         try {
           controller.close();
@@ -346,7 +602,7 @@ async function handleTranscribe(req: Request): Promise<Response> {
   try {
     const { audioAi } = createClients(getApiKey());
     const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.5-transcribe',
+      model: TRANSCRIBE_MODEL,
       input: [
         { type: 'audio', data: audioBase64, mime_type: rawMime },
         {
@@ -367,9 +623,8 @@ async function handleTranscribe(req: Request): Promise<Response> {
 
     return jsonResponse({ text: transcript });
   } catch (error) {
-    console.error('Gemini transcribe error:', error instanceof Error ? error.message : String(error));
-    const mapped = mapGeminiError(error);
-    return jsonResponse({ error: mapped.message }, mapped.status);
+    const mapped = mapGeminiError(error, 'transcribe');
+    return jsonResponse({ code: mapped.code, error: mapped.message }, mapped.status);
   }
 }
 
@@ -413,7 +668,7 @@ async function handleTts(req: Request): Promise<Response> {
   try {
     const { audioAi } = createClients(getApiKey());
     const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
+      model: TTS_MODEL,
       input: [
         {
           type: 'text',
@@ -443,9 +698,8 @@ async function handleTts(req: Request): Promise<Response> {
       mimeType: audio.mime_type || 'audio/wav',
     });
   } catch (error) {
-    console.error('Gemini TTS error:', error instanceof Error ? error.message : String(error));
-    const mapped = mapGeminiError(error);
-    return jsonResponse({ error: mapped.message }, mapped.status);
+    const mapped = mapGeminiError(error, 'tts');
+    return jsonResponse({ code: mapped.code, error: mapped.message }, mapped.status);
   }
 }
 
@@ -519,7 +773,7 @@ async function handleVideoTranslate(req: Request): Promise<Response> {
   try {
     const { ai } = createClients(getApiKey());
     const interaction = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
+      model: TEXT_MODEL,
       system_instruction: [
         'You are a professional cinematographer and multilingual translator specializing in French, Lingala, Kikongo, and English.',
         'Translate and refine the user’s description faithfully into a vivid, concise, high-impact English prompt ready to paste into free AI video generators (PixVerse, Kling AI, Hailuo AI, Luma Dream Machine).',
@@ -545,9 +799,8 @@ async function handleVideoTranslate(req: Request): Promise<Response> {
       sourceLanguage: language,
     });
   } catch (error) {
-    console.error('Video translate error:', error instanceof Error ? error.message : String(error));
-    const mapped = mapGeminiError(error);
-    return jsonResponse({ error: mapped.message }, mapped.status);
+    const mapped = mapGeminiError(error, 'video/translate');
+    return jsonResponse({ code: mapped.code, error: mapped.message }, mapped.status);
   }
 }
 
@@ -589,11 +842,31 @@ async function handleVideoGenerate(req: Request): Promise<Response> {
 
 export default async function handler(req: Request): Promise<Response> {
   const url = new URL(req.url);
-  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const rawPath = url.pathname.replace(/\/+$/, '') || '/';
+  const pathname = rawPath.startsWith('/.netlify/functions/api')
+    ? `/api${rawPath.slice('/.netlify/functions/api'.length)}` || '/'
+    : rawPath;
   const method = req.method.toUpperCase();
 
+  if (method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        Allow: 'GET, POST, OPTIONS',
+        ...SECURITY_HEADERS,
+      },
+    });
+  }
+
   if (pathname === '/api/health' && method === 'GET') {
-    return jsonResponse({ ok: true, configured: Boolean(getApiKey()) });
+    const key = getApiKey();
+    return jsonResponse({
+      ok: true,
+      configured: Boolean(key) && !isPlaceholderKey(key),
+      placeholder: Boolean(key) && isPlaceholderKey(key),
+      runtime: 'netlify-functions-v2',
+      apiVersion: 'v1beta',
+    });
   }
   if (pathname === '/api/chat' && method === 'POST') {
     return handleChat(req);

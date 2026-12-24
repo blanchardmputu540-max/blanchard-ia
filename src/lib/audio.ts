@@ -52,19 +52,39 @@ export async function transcribeAudioBlob(
   const base64 = await blobToBase64(blob);
   const rawMime = (blob.type || 'audio/webm').split(';')[0].trim();
 
-  const res = await fetch('/api/transcribe', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      audio: base64,
-      mimeType: rawMime,
-      language,
-    }),
-  });
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+  let res: Response;
+  try {
+    res = await fetch('/api/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audio: base64,
+        mimeType: rawMime,
+        language,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('La transcription vocale a pris trop de temps. Veuillez réessayer.');
+    }
+    throw new Error('Connexion interrompue pendant la transcription vocale.');
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 
-  const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+  const rawText = await res.text().catch(() => '');
+  let data: { text?: string; error?: string } = {};
+  try {
+    data = rawText ? (JSON.parse(rawText) as { text?: string; error?: string }) : {};
+  } catch {
+    data = {};
+  }
+
   if (!res.ok) {
-    throw new Error(data.error || 'Échec de la transcription vocale.');
+    throw new Error(data.error || `Échec de la transcription vocale (HTTP ${res.status}).`);
   }
   if (!data.text) {
     throw new Error('Aucun texte détecté.');
@@ -116,15 +136,30 @@ class SpeechPlayer {
     let dataUrl = ttsCache.get(cacheKey);
 
     if (!dataUrl) {
-      const res = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          language,
-          voice,
-        }),
-      });
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+      let res: Response;
+      try {
+        res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            language,
+            voice,
+          }),
+          signal: controller.signal,
+        });
+      } catch {
+        if (this.activeId !== messageId) return;
+        if (this.tryBrowserSpeechFallback(messageId, text, language, onEnded)) {
+          return;
+        }
+        this.stop();
+        throw new Error('La lecture vocale a expiré. Veuillez réessayer.');
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
 
       if (this.activeId !== messageId) return;
 
@@ -138,7 +173,7 @@ class SpeechPlayer {
         throw new Error(errPayload.error || 'Lecture audio indisponible pour le moment.');
       }
 
-      const data = (await res.json()) as { audio?: string; mimeType?: string };
+      const data = (await res.json().catch(() => ({}))) as { audio?: string; mimeType?: string };
       if (!data.audio) {
         if (this.tryBrowserSpeechFallback(messageId, text, language, onEnded)) {
           return;

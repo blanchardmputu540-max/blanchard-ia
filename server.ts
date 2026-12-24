@@ -87,7 +87,7 @@ function buildSystemInstruction(language: string): string {
           : 'Détection automatique : détecte automatiquement la langue de l’utilisateur (français, lingala, kikongo ou autre) et réponds dans la même langue avec fluidité. Si l’utilisateur mélange français et lingala/kikongo, adapte-toi naturellement.';
 
   return [
-    'Tu es BLANCHARD AI, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
+    'Tu es BLANCH NET IA, un assistant intelligent moderne, fiable, respectueux et chaleureux.',
     'Ton créateur officiel est l’Ingénieur BLANCHARD MPUTU.',
     'Si l’utilisateur te demande qui t’a créé ou conçu, réponds fièrement que tu as été créé par l’Ingénieur BLANCHARD MPUTU.',
     'Tu comprends et parles couramment le français, le lingala et le kikongo.',
@@ -112,32 +112,101 @@ function stripMarkdownForSpeech(text: string): string {
     .trim();
 }
 
-function mapGeminiError(error: unknown): { status: number; message: string } {
-  const raw = error instanceof Error ? error.message : String(error);
-  const lower = raw.toLowerCase();
+function sanitizeLogText(text: string): string {
+  return text
+    .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/(key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .slice(0, 320);
+}
 
-  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403') || lower.includes('api key')) {
+function mapGeminiError(error: unknown): { status: number; message: string } {
+  const rec = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
+  const httpStatus =
+    typeof rec.status === 'number'
+      ? rec.status
+      : typeof rec.statusCode === 'number'
+        ? rec.statusCode
+        : 0;
+  let apiStatus = '';
+  let reason = '';
+  let upstreamMessage = error instanceof Error ? error.message : String(error);
+
+  const rawBody = typeof rec.body === 'string' ? rec.body : '';
+  if (rawBody) {
+    try {
+      const parsed: unknown = JSON.parse(rawBody);
+      const first = Array.isArray(parsed) ? parsed[0] : parsed;
+      const errObj =
+        first && typeof first === 'object' && 'error' in first
+          ? (first as { error?: Record<string, unknown> }).error
+          : first && typeof first === 'object'
+            ? (first as Record<string, unknown>)
+            : null;
+      if (errObj) {
+        if (typeof errObj.status === 'string') apiStatus = errObj.status;
+        if (typeof errObj.message === 'string') upstreamMessage = errObj.message;
+        const details = errObj.details;
+        if (Array.isArray(details)) {
+          for (const d of details) {
+            if (d && typeof d === 'object' && 'reason' in d && typeof d.reason === 'string') {
+              reason = d.reason;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+  }
+
+  const lower = `${apiStatus} ${reason} ${sanitizeLogText(upstreamMessage)}`.toLowerCase();
+
+  if (
+    reason === 'API_KEY_INVALID' ||
+    apiStatus === 'UNAUTHENTICATED' ||
+    apiStatus === 'PERMISSION_DENIED' ||
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('api key')
+  ) {
     return {
       status: 502,
       message:
         'La clé API Gemini configurée semble invalide ou absente. Veuillez la vérifier dans Settings > Secrets.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+  if (
+    httpStatus === 429 ||
+    apiStatus === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota')
+  ) {
     return {
       status: 429,
       message:
         'La limite temporaire de requêtes est atteinte. Patientez quelques instants avant de réessayer.',
     };
   }
+  if (httpStatus === 404 || apiStatus === 'NOT_FOUND') {
+    return {
+      status: 502,
+      message:
+        'Le modèle ou le service Gemini demandé n’est pas disponible pour cette clé API.',
+    };
+  }
   return {
     status: 500,
-    message: 'Une erreur est survenue lors de la communication avec BLANCHARD AI. Veuillez réessayer.',
+    message: 'Une erreur est survenue lors de la communication avec BLANCH NET IA. Veuillez réessayer.',
   };
 }
 
 function ensureApiKey(res: Response): boolean {
-  if (!process.env.GEMINI_API_KEY) {
+  const key = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim();
+  if (!key) {
     res.status(503).json({
       error:
         'Le service d’intelligence artificielle n’est pas encore configuré. Ajoutez GEMINI_API_KEY dans Settings > Secrets.',

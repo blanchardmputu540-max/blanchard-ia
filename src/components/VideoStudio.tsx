@@ -122,7 +122,7 @@ export function VideoStudio({ defaultLanguage }: VideoStudioProps) {
 
         {/* Creator signature */}
         <p className="text-center text-xs text-slate-400 pt-2">
-          BLANCHARD AI — Créé par{' '}
+          BLANCH NET IA — Créé par{' '}
           <span className="text-white font-semibold">Ingénieur BLANCHARD MPUTU</span>
         </p>
       </div>

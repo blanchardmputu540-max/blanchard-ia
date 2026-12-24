@@ -80,7 +80,7 @@ export function ChatMessageItem({
 
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex items-center gap-2 text-xs">
-          <span className="font-display font-semibold text-white">BLANCHARD AI</span>
+          <span className="font-display font-semibold text-white">BLANCH NET IA</span>
           {!isStreaming && (
             <>
               <span aria-hidden="true" className="text-slate-600">·</span>

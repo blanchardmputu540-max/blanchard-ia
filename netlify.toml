@@ -11,6 +11,7 @@
 
 [functions]
   node_bundler = "esbuild"
+  external_node_modules = ["@google/genai"]
 
 # Redirection SPA (toutes les routes hors /api/* renvoient index.html)
 # Note : la fonction netlify/functions/api.ts déclare config.path = "/api/*"

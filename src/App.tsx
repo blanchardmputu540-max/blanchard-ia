@@ -57,6 +57,11 @@ export default function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [lastFailedRequest, setLastFailedRequest] = useState<{
+    content: string;
+    inputMethod: InputMethod;
+    language: AppLanguage;
+  } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
@@ -306,6 +311,7 @@ export default function App() {
       }
 
       setBannerError(null);
+      setLastFailedRequest(null);
       userScrolledUpRef.current = false;
       speechPlayer.stop();
       setSpeakingMessageId(null);
@@ -315,7 +321,7 @@ export default function App() {
       let nextConvs = conversations;
       const now = Date.now();
 
-      // Create a new conversation if none is selected
+      // Create a new conversation immediately (non-blocking cloud persistence)
       if (!convId) {
         convId = createId('conv');
         const newTitle = sanitizeTitle(content.slice(0, 64));
@@ -333,12 +339,9 @@ export default function App() {
         setActiveConversationId(convId);
 
         if (useCloud && user) {
-          try {
-            await createCloudConversation(user.uid, convId, newTitle, activeLang);
-          } catch (err) {
+          void createCloudConversation(user.uid, convId, newTitle, activeLang).catch((err) => {
             console.error('Failed to create cloud conversation:', err);
-            setBannerError('Impossible de sauvegarder la conversation dans le cloud.');
-          }
+          });
         } else {
           saveLocalConversations(nextConvs);
         }
@@ -375,7 +378,7 @@ export default function App() {
       setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
       setIsStreaming(true);
 
-      // Persist user message immediately
+      // Persist user message immediately (non-blocking)
       if (useCloud && user) {
         void saveCloudMessage(user.uid, convId, {
           id: userMsgId,
@@ -395,7 +398,7 @@ export default function App() {
       const timeoutId = window.setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, 80_000);
+      }, 35_000);
 
       let accumulated = '';
       let streamError: string | null = null;
@@ -412,6 +415,7 @@ export default function App() {
               type?: string;
               text?: string;
               message?: string;
+              error?: string;
             };
             if (evt.type === 'delta' && evt.text) {
               accumulated += evt.text;
@@ -422,7 +426,7 @@ export default function App() {
                 )
               );
             } else if (evt.type === 'error') {
-              streamError = evt.message || 'Erreur lors de la génération.';
+              streamError = evt.message || evt.error || 'Erreur lors de la génération.';
             }
           } catch {
             // Ignore malformed SSE chunk
@@ -433,7 +437,10 @@ export default function App() {
       try {
         const response = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+          },
           body: JSON.stringify({
             messages: historyForApi,
             language: activeLang,
@@ -441,39 +448,73 @@ export default function App() {
           signal: controller.signal,
         });
 
-        if (!response.ok || !response.body) {
-          const errData = (await response.json().catch(() => ({}))) as { error?: string };
+        if (!response.ok) {
+          const rawErr = await response.text().catch(() => '');
+          let parsedErr = '';
+          try {
+            const errJson = JSON.parse(rawErr) as { error?: string; message?: string };
+            parsedErr = errJson.error || errJson.message || '';
+          } catch {
+            // Réponse HTML/texte d'une passerelle (ex. timeout Netlify 502/504)
+          }
           throw new Error(
-            errData.error || 'Le serveur n’a pas pu répondre. Veuillez réessayer.'
+            parsedErr ||
+              (response.status === 502 || response.status === 504
+                ? 'Le serveur Netlify n’a pas répondu à temps. Veuillez réessayer.'
+                : `Le serveur a renvoyé une erreur (${response.status}). Veuillez réessayer.`)
           );
         }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const blocks = buffer.split(/\r?\n\r?\n/);
-          buffer = blocks.pop() ?? '';
-
-          for (const block of blocks) {
-            processSseChunk(block);
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('application/json')) {
+          const data = (await response.json().catch(() => ({}))) as {
+            text?: string;
+            error?: string;
+            message?: string;
+          };
+          if (data.error) {
+            throw new Error(data.error);
           }
-        }
+          const reply = (data.text || data.message || '').trim();
+          if (reply) {
+            accumulated = reply;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, content: reply } : m))
+            );
+          }
+        } else if (response.body) {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-        // Flush any remaining SSE line not terminated by a blank line
-        if (buffer.trim()) {
-          processSseChunk(buffer);
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? '';
+
+            for (const block of blocks) {
+              processSseChunk(block);
+            }
+          }
+
+          // Flush any remaining SSE line not terminated by a blank line
+          if (buffer.trim()) {
+            processSseChunk(buffer);
+          }
+        } else {
+          const fallbackText = await response.text().catch(() => '');
+          if (fallbackText.trim()) {
+            processSseChunk(fallbackText);
+          }
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           if (timedOut) {
             streamError =
-              'Le délai d’attente a été dépassé. Vérifiez votre connexion et réessayez.';
+              'Le délai d’attente a été dépassé (35 s). Vérifiez votre connexion et réessayez.';
           } else {
             stoppedByUser = true;
           }
@@ -481,7 +522,7 @@ export default function App() {
           streamError =
             err instanceof Error
               ? err.message
-              : 'Connexion interrompue avec BLANCHARD AI.';
+              : 'Connexion interrompue avec BLANCH NET IA.';
         }
       } finally {
         window.clearTimeout(timeoutId);
@@ -491,11 +532,12 @@ export default function App() {
 
       if (!streamError && !stoppedByUser && !accumulated.trim()) {
         streamError =
-          'Aucune réponse n’a été reçue de BLANCHARD AI. Veuillez réessayer.';
+          'Aucune réponse n’a été reçue de BLANCH NET IA. Vérifiez la configuration Gemini et réessayez.';
       }
 
       if (streamError) {
         setBannerError(streamError);
+        setLastFailedRequest({ content, inputMethod, language: activeLang });
       }
 
       const finalAssistantText = accumulated.trim();
@@ -619,7 +661,7 @@ export default function App() {
                 ? 'STUDIO VIDÉO'
                 : activeConversation
                   ? activeConversation.title
-                  : 'BLANCHARD AI'}
+                  : 'BLANCH NET IA'}
             </span>
           </div>
 
@@ -705,25 +747,44 @@ export default function App() {
           <VideoStudio defaultLanguage={preferences.preferredLanguage} />
         ) : (
           <>
-            {/* Dismissible inline error banner */}
+            {/* Dismissible inline error banner with one-tap Retry */}
             {bannerError && (
               <div className="shrink-0 px-3 sm:px-6 pt-3">
                 <div
                   role="alert"
-                  className="max-w-3xl mx-auto flex items-start justify-between gap-3 px-4 py-3 rounded-xl bg-rose-950/60 border border-rose-400/35 text-rose-100 text-xs sm:text-sm"
+                  className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 rounded-xl bg-rose-950/60 border border-rose-400/35 text-rose-100 text-xs sm:text-sm"
                 >
-                  <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
                     <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
                     <span className="leading-snug">{bannerError}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setBannerError(null)}
-                    className="min-h-[32px] min-w-[32px] -my-1 -mr-1 flex items-center justify-center rounded-lg text-rose-200 hover:bg-rose-500/20 transition-colors shrink-0"
-                    aria-label="Fermer le message"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {lastFailedRequest && !isStreaming && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const req = lastFailedRequest;
+                          setBannerError(null);
+                          setLastFailedRequest(null);
+                          void handleSendMessage(req.content, req.inputMethod, req.language);
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        Réessayer
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBannerError(null);
+                        setLastFailedRequest(null);
+                      }}
+                      className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-rose-200 hover:bg-rose-500/20 transition-colors shrink-0"
+                      aria-label="Fermer le message"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
