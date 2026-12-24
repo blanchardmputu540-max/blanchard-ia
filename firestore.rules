@@ -1,0 +1,175 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global hardened helper primitives
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidLanguage(lang) {
+      return lang is string && lang.size() <= 8 && lang in ['auto', 'fr', 'ln', 'kg'];
+    }
+
+    function isValidVoice(voice) {
+      return voice is string && voice.size() <= 16 && voice in ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    }
+
+    // ---------------------------------------------------------
+    // Validation blueprints (Anti-Update-Gap)
+    // ---------------------------------------------------------
+    function isValidUserPreferences(data) {
+      return data.keys().hasAll(['ownerId', 'preferredLanguage', 'autoReadAloud', 'voiceName', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'preferredLanguage', 'autoReadAloud', 'voiceName', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidLanguage(data.preferredLanguage)
+        && data.autoReadAloud is bool
+        && isValidVoice(data.voiceName)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'language', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'language', 'messageCount', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && isValidLanguage(data.language)
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidMessage(data, convId) {
+      return data.keys().hasAll(['ownerId', 'conversationId', 'role', 'content', 'language', 'inputMethod', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'conversationId', 'role', 'content', 'language', 'inputMethod', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.conversationId)
+        && data.conversationId == convId
+        && data.role is string
+        && data.role.size() <= 16
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 32000
+        && isValidLanguage(data.language)
+        && data.inputMethod is string
+        && data.inputMethod.size() <= 16
+        && data.inputMethod in ['text', 'voice']
+        && data.createdAt == request.time;
+    }
+
+    function ownsParentConversation(convId) {
+      return exists(/databases/$(database)/documents/conversations/$(convId))
+        && get(/databases/$(database)/documents/conversations/$(convId)).data.ownerId == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // /users/{userId} — non-PII user preferences
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserPreferences(incoming());
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserPreferences(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['preferredLanguage', 'autoReadAloud', 'voiceName', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // /conversations/{conversationId}
+    // ---------------------------------------------------------
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() && isValidId(conversationId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().messageCount == 0;
+
+      allow update: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['language', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'language', 'messageCount', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(conversationId) && existing().ownerId == request.auth.uid;
+
+      // ---------------------------------------------------------
+      // /conversations/{conversationId}/messages/{messageId}
+      // ---------------------------------------------------------
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentConversation(conversationId);
+
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), conversationId)
+          && ownsParentConversation(conversationId);
+
+        // Messages are append-only immutable records once created
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

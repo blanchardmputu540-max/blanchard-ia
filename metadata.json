@@ -1,0 +1,6 @@
+{
+  "name": "BLANCHARD AI",
+  "description": "Assistant intelligent multilingue (français, lingala, kikongo) avec chat texte, saisie vocale et lecture à haute voix. Créé par Ingénieur BLANCHARD MPUTU.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

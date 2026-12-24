@@ -1,0 +1,36 @@
+# Configuration de déploiement Netlify pour BLANCHARD AI
+# Hébergement gratuit (plan Starter Netlify, aucune facturation requise)
+
+[build]
+  command = "npm run build:web"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+
+# Redirection SPA (toutes les routes hors /api/* renvoient index.html)
+# Note : la fonction netlify/functions/api.ts déclare config.path = "/api/*"
+# et est donc exécutée en priorité par Netlify Functions v2.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# En-têtes de sécurité de base
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "SAMEORIGIN"
+    Referrer-Policy = "no-referrer"
+    Permissions-Policy = "microphone=(self)"
+
+# Cache long pour les assets statiques versionnés par Vite
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

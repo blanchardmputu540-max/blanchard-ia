@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+server.js
+.netlify/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+.env*
+!.env.example
+

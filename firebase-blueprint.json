@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Préférences non sensibles de l'utilisateur pour BLANCHARD AI (aucune donnée personnelle / PII stockée).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth du propriétaire."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["auto", "fr", "ln", "kg"],
+          "description": "Langue par défaut des réponses."
+        },
+        "autoReadAloud": {
+          "type": "boolean",
+          "description": "Active ou désactive la lecture audio automatique des réponses."
+        },
+        "voiceName": {
+          "type": "string",
+          "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"],
+          "description": "Voix Gemini TTS sélectionnée."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de dernière mise à jour."
+        }
+      },
+      "required": ["ownerId", "preferredLanguage", "autoReadAloud", "voiceName", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Session de discussion BLANCHARD AI appartenant à un utilisateur.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth du propriétaire."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Titre concis de la conversation."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["auto", "fr", "ln", "kg"],
+          "description": "Langue principale de la conversation."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Nombre de messages dans la conversation (0 à 5000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de création."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de dernière activité."
+        }
+      },
+      "required": ["ownerId", "title", "language", "messageCount", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Message individuel (utilisateur ou assistant) au sein d'une conversation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth du propriétaire."
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifiant de la conversation parente."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Émetteur du message."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Contenu texte Markdown du message."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["auto", "fr", "ln", "kg"],
+          "description": "Langue sélectionnée lors du message."
+        },
+        "inputMethod": {
+          "type": "string",
+          "enum": ["text", "voice"],
+          "description": "Mode de saisie du message."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de création."
+        }
+      },
+      "required": ["ownerId", "conversationId", "role", "content", "language", "inputMethod", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Préférences privées de l'utilisateur authentifié (sans PII)."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Historique des conversations de l'utilisateur."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages d'une conversation, rattachés au propriétaire parent."
+    }
+  }
+}
