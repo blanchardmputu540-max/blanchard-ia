@@ -159,9 +159,15 @@ export function saveLocalMessages(conversationId: string, messages: ChatMessage[
             retryAfterSec: m.inlineCard.retryAfterSec,
             generatedImageMime: m.inlineCard.generatedImageMime,
             generatedImageUrl:
-              m.inlineCard.generatedImageUrl && m.inlineCard.generatedImageUrl.length <= 350_000
+              m.inlineCard.generatedImageUrl && m.inlineCard.generatedImageUrl.length <= 600_000
                 ? m.inlineCard.generatedImageUrl
                 : undefined,
+            imageWidth: m.inlineCard.imageWidth,
+            imageHeight: m.inlineCard.imageHeight,
+            imageBytes: m.inlineCard.imageBytes,
+            qualityTier: m.inlineCard.qualityTier,
+            qualityLabel: m.inlineCard.qualityLabel,
+            qualityNote: m.inlineCard.qualityNote,
             brandName: m.inlineCard.brandName,
             posterData: m.inlineCard.posterData,
             svgMarkup:

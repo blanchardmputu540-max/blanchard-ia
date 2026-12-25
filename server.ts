@@ -23,6 +23,15 @@ import {
   isPlaceholderKey,
   translateImagePromptToEnglish,
 } from './shared/aiBrain.ts';
+import { enhancePhotoWithCodeFormer } from './shared/photoEnhance.ts';
+import { getBudgetStatus } from './shared/budgetGuard.ts';
+import {
+  editOpenAiImage,
+  generateOpenAiImage,
+  normalizeOpenAiQuality,
+  normalizeOpenAiSize,
+} from './shared/openaiProvider.ts';
+import { generateFreeAiVideo } from './shared/freeVideo.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -205,6 +214,11 @@ app.get('/api/health', (_req: Request, res: Response) => {
 
 app.get('/api/diagnostics', (_req: Request, res: Response) => {
   res.json(buildDiagnosticStatus(process.env));
+});
+
+app.get('/api/budget', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getBudgetStatus(process.env));
 });
 
 // -------------------------------------------------------------
@@ -771,11 +785,318 @@ app.post('/api/image/generate', async (req: Request, res: Response) => {
     ok: true,
     imageUrl: `data:${gen.mimeType || 'image/jpeg'};base64,${gen.base64}`,
     mimeType: gen.mimeType || 'image/jpeg',
+    width: gen.width,
+    height: gen.height,
+    bytes: gen.bytes,
+    qualityTier: gen.qualityTier,
+    qualityLabel: gen.qualityLabel,
+    qualityNote: gen.qualityNote,
     promptEnglish,
     provider: gen.provider || 'Pollinations',
     aspectRatio,
     directUrl: gen.directUrl,
   });
+});
+
+// -------------------------------------------------------------
+// POST /api/photo/enhance — Free HD Photo Enhancement (CodeFormer)
+// Official Remini API is discontinued — returns raw binary image
+// with real verified metadata headers (no base64 response bloat).
+// -------------------------------------------------------------
+app.post('/api/photo/enhance', async (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`photo_enhance:${ip}`, 10)) {
+    res.status(429).json({
+      ok: false,
+      errorCode: 'RATE_LIMIT',
+      error: 'Trop de demandes d’amélioration photo. Patientez une minute.',
+    });
+    return;
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ ok: false, errorCode: 'INVALID_IMAGE', error: 'Requête invalide.' });
+    return;
+  }
+
+  let rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  let mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+  if (rawBase64.startsWith('data:')) {
+    const match = rawBase64.match(/^data:([^;]+);base64,(.*)$/s);
+    if (match) {
+      if (!mimeType) mimeType = match[1];
+      rawBase64 = match[2].trim();
+    }
+  }
+  if (!mimeType) mimeType = 'image/jpeg';
+
+  if (!rawBase64 || rawBase64.length > 8_200_000) {
+    res.status(400).json({
+      ok: false,
+      errorCode: rawBase64 ? 'IMAGE_TOO_LARGE' : 'INVALID_IMAGE',
+      error: rawBase64
+        ? 'Image trop volumineuse (maximum 6 Mo pour l’amélioration HD).'
+        : 'Aucune image fournie.',
+    });
+    return;
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  const result = await enhancePhotoWithCodeFormer({
+    imageBytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+    mimeType,
+    fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+    fidelity: typeof body.fidelity === 'number' ? body.fidelity : undefined,
+    upscale: body.upscale === 1 ? 1 : 2,
+    faceAlign: typeof body.faceAlign === 'boolean' ? body.faceAlign : true,
+    backgroundEnhance: typeof body.backgroundEnhance === 'boolean' ? body.backgroundEnhance : true,
+    faceUpsample: typeof body.faceUpsample === 'boolean' ? body.faceUpsample : true,
+    timeoutMs: 60_000,
+  });
+
+  if (!result.ok) {
+    const status =
+      result.errorCode === 'INVALID_IMAGE' || result.errorCode === 'IMAGE_TOO_LARGE'
+        ? 400
+        : result.errorCode === 'QUOTA_LIMIT'
+          ? 429
+          : result.errorCode === 'TIMEOUT'
+            ? 504
+            : 502;
+    res.status(status).json({
+      ok: false,
+      errorCode: result.errorCode,
+      error: result.error,
+    });
+    return;
+  }
+
+  res.setHeader('Content-Type', result.mimeType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Image-Width', String(result.width));
+  res.setHeader('X-Image-Height', String(result.height));
+  res.setHeader('X-Source-Width', String(result.sourceWidth));
+  res.setHeader('X-Source-Height', String(result.sourceHeight));
+  res.setHeader('X-Quality-Tier', result.qualityTier);
+  res.setHeader('X-Quality-Label', encodeURIComponent(result.qualityLabel));
+  res.setHeader('X-Provider', encodeURIComponent(result.provider));
+  res.setHeader('X-Fidelity', String(result.fidelity));
+  res.setHeader('X-Upscale-Used', String(result.upscaleUsed));
+  if (result.upscaleNote) {
+    res.setHeader('X-Upscale-Note', encodeURIComponent(result.upscaleNote));
+  }
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Image-Width, X-Image-Height, X-Source-Width, X-Source-Height, X-Quality-Tier, X-Quality-Label, X-Provider, X-Fidelity, X-Upscale-Used, X-Upscale-Note'
+  );
+  res.send(Buffer.from(result.buffer));
+});
+
+// -------------------------------------------------------------
+// POST /api/openai/image/generate — Official GPT Image 2.6 (LOCKED $0)
+// -------------------------------------------------------------
+app.post('/api/openai/image/generate', async (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`openai_img:${ip}`, 10)) {
+    res.status(429).json({
+      ok: false,
+      errorCode: 'RATE_LIMIT',
+      error: 'Trop de requêtes. Patientez une minute.',
+    });
+    return;
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ ok: false, errorCode: 'INVALID_REQUEST', error: 'Requête invalide.' });
+    return;
+  }
+
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length < 3 || prompt.length > 3200) {
+    res.status(400).json({
+      ok: false,
+      errorCode: 'INVALID_PROMPT',
+      error: 'Décrivez l’image souhaitée (entre 3 et 3 200 caractères).',
+    });
+    return;
+  }
+
+  const variant = body.variant === 'flare' ? 'flare' : 'sunburst';
+  const quality = normalizeOpenAiQuality(body.quality);
+  const size = normalizeOpenAiSize(body.size);
+  const confirmPaid = body.confirmPaid === true;
+
+  const result = await generateOpenAiImage({
+    prompt,
+    variant,
+    quality,
+    size,
+    confirmPaid,
+  });
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(result.httpStatus).json(result);
+});
+
+// -------------------------------------------------------------
+// POST /api/openai/image/edit — Official GPT Image 2.6 Edit (LOCKED $0)
+// -------------------------------------------------------------
+app.post('/api/openai/image/edit', async (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`openai_edit:${ip}`, 8)) {
+    res.status(429).json({
+      ok: false,
+      errorCode: 'RATE_LIMIT',
+      error: 'Trop de requêtes de retouche. Patientez une minute.',
+    });
+    return;
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ ok: false, errorCode: 'INVALID_REQUEST', error: 'Requête invalide.' });
+    return;
+  }
+
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length < 3 || prompt.length > 3200) {
+    res.status(400).json({
+      ok: false,
+      errorCode: 'INVALID_PROMPT',
+      error: 'Décrivez la retouche souhaitée (entre 3 et 3 200 caractères).',
+    });
+    return;
+  }
+
+  let rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  let mimeType = typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
+  if (rawBase64.startsWith('data:')) {
+    const match = rawBase64.match(/^data:([^;]+);base64,(.*)$/s);
+    if (match) {
+      if (!mimeType) mimeType = match[1].toLowerCase();
+      rawBase64 = match[2].trim();
+    }
+  }
+  if (!mimeType) mimeType = 'image/jpeg';
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+    res.status(400).json({
+      ok: false,
+      errorCode: 'INVALID_IMAGE',
+      error: 'Format d’image non pris en charge (utilisez JPG, PNG ou WebP).',
+    });
+    return;
+  }
+  if (!rawBase64 || rawBase64.length > 8_200_000) {
+    res.status(400).json({
+      ok: false,
+      errorCode: rawBase64 ? 'IMAGE_TOO_LARGE' : 'INVALID_IMAGE',
+      error: rawBase64 ? 'Image trop volumineuse (maximum 6 Mo).' : 'Aucune image fournie.',
+    });
+    return;
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  const variant = body.variant === 'flare' ? 'flare' : 'sunburst';
+  const quality = normalizeOpenAiQuality(body.quality);
+  const size = normalizeOpenAiSize(body.size);
+  const confirmPaid = body.confirmPaid === true;
+
+  const result = await editOpenAiImage({
+    imageBytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+    mimeType,
+    fileName: typeof body.fileName === 'string' ? body.fileName.slice(0, 80) : undefined,
+    prompt,
+    variant,
+    quality,
+    size,
+    confirmPaid,
+  });
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(result.httpStatus).json(result);
+});
+
+// -------------------------------------------------------------
+// POST /api/video/generate-free — Real AI MP4 (LTX-Video ZeroGPU)
+// -------------------------------------------------------------
+app.post('/api/video/generate-free', async (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`video_free:${ip}`, 6)) {
+    res.status(429).json({
+      ok: false,
+      errorCode: 'RATE_LIMIT',
+      error: 'Trop de demandes vidéo. Patientez une minute.',
+    });
+    return;
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ ok: false, errorCode: 'INVALID_PROMPT', error: 'Requête invalide.' });
+    return;
+  }
+
+  const suppliedEnglish = typeof body.promptEnglish === 'string' ? body.promptEnglish.trim() : '';
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!suppliedEnglish && !rawPrompt) {
+    res.status(400).json({
+      ok: false,
+      errorCode: 'INVALID_PROMPT',
+      error: 'Décrivez la scène vidéo à générer.',
+    });
+    return;
+  }
+  if (suppliedEnglish.length > 1000 || rawPrompt.length > 2500) {
+    res.status(400).json({
+      ok: false,
+      errorCode: 'INVALID_PROMPT',
+      error: 'Description vidéo trop longue.',
+    });
+    return;
+  }
+
+  const aspectRatio: '9:16' | '16:9' | '1:1' =
+    body.aspectRatio === '9:16' || body.aspectRatio === '16:9' || body.aspectRatio === '1:1'
+      ? body.aspectRatio
+      : detectAspectRatio(rawPrompt || suppliedEnglish, '16:9');
+
+  const promptEnglish = suppliedEnglish || (await translateImagePromptToEnglish(rawPrompt));
+  const result = await generateFreeAiVideo({
+    promptEnglish,
+    aspectRatio,
+    timeoutMs: 65_000,
+  });
+
+  if (!result.ok) {
+    const status =
+      result.errorCode === 'INVALID_PROMPT'
+        ? 400
+        : result.errorCode === 'QUOTA_LIMIT'
+          ? 429
+          : result.errorCode === 'TIMEOUT'
+            ? 504
+            : 502;
+    res.status(status).json({
+      ok: false,
+      errorCode: result.errorCode,
+      error: result.error,
+    });
+    return;
+  }
+
+  res.setHeader('Content-Type', result.mimeType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Video-Width', String(result.width));
+  res.setHeader('X-Video-Height', String(result.height));
+  res.setHeader('X-Video-Duration', String(result.durationSec));
+  res.setHeader('X-Provider', encodeURIComponent(result.provider));
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Video-Width, X-Video-Height, X-Video-Duration, X-Provider'
+  );
+  res.send(Buffer.from(result.buffer));
 });
 
 // Unknown API routes return JSON 404

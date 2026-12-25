@@ -6,6 +6,8 @@ import {
   svgToDataUrl,
   type PosterDesignData,
 } from './svgDesign.ts';
+import { inspectImageBytes, type ImageQualityTier } from './imageMeta.ts';
+import { getBudgetStatus, isConfiguredSecret } from './budgetGuard.ts';
 
 export const ALLOWED_LANGUAGES = new Set(['auto', 'fr', 'ln', 'kg']);
 export const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
@@ -50,6 +52,8 @@ export interface PhotoEditSettings {
   filter?: PhotoFilter;
   brightness?: number;
   contrast?: number;
+  saturation?: number;
+  sharpness?: number;
   rotation?: number;
   cropRatio?: 'original' | VideoAspectRatio;
   caption?: string;
@@ -63,9 +67,18 @@ export interface InlineCardPayload {
   aspectRatio?: VideoAspectRatio;
   showFreeVideoLinks?: boolean;
   showLocalPhotoEditor?: boolean;
+  showPhotoEnhancer?: boolean;
+  enhanceFidelity?: number;
+  enhanceUpscale?: 1 | 2;
   showLocalVideoAnimator?: boolean;
   generatedImageUrl?: string;
   generatedImageMime?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  imageBytes?: number;
+  qualityTier?: ImageQualityTier;
+  qualityLabel?: string;
+  qualityNote?: string;
   promptEnglish?: string;
   provider?: string;
   errorCode?: string;
@@ -204,16 +217,38 @@ export function createGeminiClients(apiKey: string) {
   return { ai, audioAi: ai };
 }
 
-export function getPollinationsDimensions(aspectRatio: VideoAspectRatio): { width: number; height: number } {
+export function getPollinationsDimensions(
+  aspectRatio: VideoAspectRatio,
+  hdTarget = true
+): { width: number; height: number } {
+  if (hdTarget) {
+    if (aspectRatio === '9:16') return { width: 720, height: 1280 };
+    if (aspectRatio === '16:9') return { width: 1280, height: 720 };
+    return { width: 1024, height: 1024 };
+  }
   if (aspectRatio === '9:16') return { width: 576, height: 1024 };
   if (aspectRatio === '16:9') return { width: 1024, height: 576 };
   return { width: 768, height: 768 };
 }
 
-export function buildPollinationsUrl(promptEnglish: string, aspectRatio: VideoAspectRatio): string {
-  const { width, height } = getPollinationsDimensions(aspectRatio);
-  const safePrompt = promptEnglish.trim().slice(0, 600);
+export function buildPollinationsUrl(
+  promptEnglish: string,
+  aspectRatio: VideoAspectRatio,
+  hdTarget = true
+): string {
+  const { width, height } = getPollinationsDimensions(aspectRatio, hdTarget);
+  const safePrompt = promptEnglish.trim().slice(0, 680);
   return `https://image.pollinations.ai/prompt/${encodeURIComponent(safePrompt)}?width=${width}&height=${height}&nologo=true&model=sana`;
+}
+
+function buildPollinationsGenHdUrl(
+  promptEnglish: string,
+  aspectRatio: VideoAspectRatio
+): string {
+  const width = aspectRatio === '9:16' ? 1080 : aspectRatio === '16:9' ? 1920 : 1024;
+  const height = aspectRatio === '9:16' ? 1920 : aspectRatio === '16:9' ? 1080 : 1024;
+  const safePrompt = promptEnglish.trim().slice(0, 750);
+  return `https://gen.pollinations.ai/image/${encodeURIComponent(safePrompt)}?model=zimage&width=${width}&height=${height}&nologo=true`;
 }
 
 export async function translateImagePromptToEnglish(
@@ -228,7 +263,7 @@ export async function translateImagePromptToEnglish(
     const res = await ai.interactions.create({
       model: TEXT_MODEL,
       system_instruction:
-        'You are an expert prompt engineer for realistic AI image generation. Translate and refine the user request (French, Lingala, Kikongo, or English) into ONE vivid, natural English visual prompt (1 to 3 concise sentences). Preserve authentic African people, skin tones, clothing, hairstyles, warm natural lighting, and cultural settings with deep respect. Remove command phrases like "crée une image de". Output ONLY the English prompt.',
+        'You are a senior photography & visual prompt engineer. Translate and refine the user request (French, Lingala, Kikongo, or English) into ONE vivid, natural, razor-sharp English visual prompt (2 to 3 concise sentences). Emphasize natural lighting, crisp focus on eyes and facial features, realistic hands and proportions, authentic textures of fabrics and environments, balanced composition, and respectful authentic African people/culture when relevant. Avoid empty buzzwords like "8k masterwork". Remove command verbs like "crée une image de". Output ONLY the English prompt.',
       input: cleaned,
       store: false,
     });
@@ -243,6 +278,12 @@ export interface ImageGenResult {
   ok: boolean;
   base64?: string;
   mimeType?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
+  qualityTier?: ImageQualityTier;
+  qualityLabel?: string;
+  qualityNote?: string;
   provider?: string;
   errorCode?: string;
   error?: string;
@@ -250,23 +291,14 @@ export interface ImageGenResult {
   directUrl: string;
 }
 
-export async function fetchPollinationsImage(
-  promptEnglish: string,
-  aspectRatio: VideoAspectRatio,
-  timeoutMs = 28_000
+async function fetchImageCandidate(
+  url: string,
+  headers: Record<string, string>,
+  fallbackProvider: string,
+  timeoutMs: number
 ): Promise<ImageGenResult> {
-  const directUrl = buildPollinationsUrl(promptEnglish, aspectRatio);
-  const pollKey = cleanApiKey(process.env.POLLINATIONS_API_KEY);
-  const headers: Record<string, string> = {
-    Accept: 'image/jpeg, image/png, image/webp, image/*',
-    'User-Agent': 'BLANCH-IA/1.0',
-  };
-  if (pollKey) {
-    headers.Authorization = `Bearer ${pollKey}`;
-  }
-
   try {
-    const res = await fetch(directUrl, {
+    const res = await fetch(url, {
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(timeoutMs),
@@ -295,7 +327,7 @@ export async function fetchPollinationsImage(
         error: parsedRetry
           ? `Limite gratuite du moteur d’image Pollinations atteinte (1 image toutes les 45 s par réseau). Patientez ${parsedRetry} s ou essayez depuis votre appareil.`
           : 'Limite gratuite du moteur d’image Pollinations atteinte (1 image toutes les 45 s par réseau). Patientez un instant ou essayez depuis votre appareil.',
-        directUrl,
+        directUrl: url,
       };
     }
 
@@ -303,8 +335,8 @@ export async function fetchPollinationsImage(
       return {
         ok: false,
         errorCode: `HTTP_${res.status}`,
-        error: `Le moteur d’image Pollinations a renvoyé une erreur (HTTP ${res.status}). Réessayez dans quelques secondes.`,
-        directUrl,
+        error: `Le moteur d’image a renvoyé une erreur (HTTP ${res.status}). Réessayez dans quelques secondes.`,
+        directUrl: url,
       };
     }
 
@@ -313,30 +345,54 @@ export async function fetchPollinationsImage(
         ok: false,
         errorCode: 'INVALID_IMAGE_RESPONSE',
         error: 'Le moteur d’image n’a pas renvoyé un fichier image valide. Veuillez réessayer.',
-        directUrl,
+        directUrl: url,
       };
     }
 
     const arrayBuffer = await res.arrayBuffer();
-    if (arrayBuffer.byteLength < 2048) {
+    if (arrayBuffer.byteLength < 4096) {
       return {
         ok: false,
         errorCode: 'EMPTY_IMAGE',
-        error: 'Le fichier image reçu est vide ou incomplet. Veuillez réessayer.',
-        directUrl,
+        error: 'Le fichier image reçu est vide ou de qualité insuffisante. Veuillez réessayer.',
+        directUrl: url,
       };
     }
 
-    const base64 = Buffer.from(arrayBuffer).toString('base64');
+    const u8 = new Uint8Array(arrayBuffer);
     const mimeType = contentType.split(';')[0].trim() || 'image/jpeg';
-    const modelUsed = res.headers.get('x-model-used') || 'sana';
+    const info = inspectImageBytes(u8, mimeType);
+    if (info && (info.width < 256 || info.height < 256)) {
+      return {
+        ok: false,
+        errorCode: 'LOW_RESOLUTION',
+        error: `Image reçue en trop faible résolution (${info.width}×${info.height} px). Nouvelle tentative recommandée.`,
+        directUrl: url,
+      };
+    }
+
+    const modelUsed = res.headers.get('x-model-used') || fallbackProvider;
+    const providerLabel = modelUsed.startsWith('Pollinations') ? modelUsed : `Pollinations (${modelUsed})`;
+    const isFreeCapped =
+      !cleanApiKey(process.env.POLLINATIONS_API_KEY) &&
+      info &&
+      info.qualityTier === 'standard';
+    const qualityNote = isFreeCapped
+      ? `Résolution réelle plafonnée à ${info.width}×${info.height} px par le moteur gratuit (sana), qui ajoute aussi un filigrane. Aucun agrandissement artificiel appliqué.`
+      : undefined;
 
     return {
       ok: true,
-      base64,
+      base64: Buffer.from(arrayBuffer).toString('base64'),
       mimeType,
-      provider: `Pollinations (${modelUsed})`,
-      directUrl,
+      width: info?.width,
+      height: info?.height,
+      bytes: arrayBuffer.byteLength,
+      qualityTier: info?.qualityTier,
+      qualityLabel: info?.qualityLabel,
+      qualityNote,
+      provider: providerLabel,
+      directUrl: url,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -347,9 +403,52 @@ export async function fetchPollinationsImage(
       error: isTimeout
         ? 'Le moteur d’image Pollinations a dépassé le délai d’attente. Veuillez réessayer.'
         : 'Impossible de joindre le moteur d’image Pollinations pour le moment. Réessayez.',
-      directUrl,
+      directUrl: url,
     };
   }
+}
+
+export async function fetchPollinationsImage(
+  promptEnglish: string,
+  aspectRatio: VideoAspectRatio,
+  timeoutMs = 28_000
+): Promise<ImageGenResult> {
+  const freeUrl = buildPollinationsUrl(promptEnglish, aspectRatio, true);
+  const pollKey = cleanApiKey(process.env.POLLINATIONS_API_KEY);
+  const baseHeaders: Record<string, string> = {
+    Accept: 'image/jpeg, image/png, image/webp, image/*',
+    'User-Agent': 'BLANCH-IA/1.0',
+  };
+
+  // If user configured an optional Pollinations API key, try HD Z-Image Turbo first.
+  if (pollKey) {
+    const hdUrl = buildPollinationsGenHdUrl(promptEnglish, aspectRatio);
+    const hdResult = await fetchImageCandidate(
+      hdUrl,
+      { ...baseHeaders, Authorization: `Bearer ${pollKey}` },
+      'z-image-turbo',
+      timeoutMs
+    );
+    if (hdResult.ok) return hdResult;
+  }
+
+  // Free anonymous engine (Pollinations sana) with one short retry on transient 503/502/bad response.
+  const freeHeaders = pollKey ? { ...baseHeaders, Authorization: `Bearer ${pollKey}` } : baseHeaders;
+  let result = await fetchImageCandidate(freeUrl, freeHeaders, 'sana', timeoutMs);
+  if (
+    !result.ok &&
+    (result.errorCode === 'HTTP_503' ||
+      result.errorCode === 'HTTP_502' ||
+      result.errorCode === 'EMPTY_IMAGE' ||
+      result.errorCode === 'LOW_RESOLUTION')
+  ) {
+    await new Promise((r) => setTimeout(r, 1800));
+    result = await fetchImageCandidate(freeUrl, freeHeaders, 'sana', timeoutMs);
+  }
+  return {
+    ...result,
+    directUrl: result.directUrl || freeUrl,
+  };
 }
 
 export function normalizeAspectRatio(value: unknown, fallback: VideoAspectRatio = '1:1'): VideoAspectRatio {
@@ -362,6 +461,8 @@ export function normalizePhotoEditSettings(args: Record<string, unknown>): Photo
     args.filter === 'bw' || args.filter === 'sepia' || args.filter === 'warm' ? args.filter : 'none';
   const rawBrightness = typeof args.brightness === 'number' && Number.isFinite(args.brightness) ? args.brightness : 100;
   const rawContrast = typeof args.contrast === 'number' && Number.isFinite(args.contrast) ? args.contrast : 105;
+  const rawSaturation = typeof args.saturation === 'number' && Number.isFinite(args.saturation) ? args.saturation : 100;
+  const rawSharpness = typeof args.sharpness === 'number' && Number.isFinite(args.sharpness) ? args.sharpness : 0;
   const rawRotation = typeof args.rotation === 'number' && Number.isFinite(args.rotation) ? args.rotation : 0;
   const rotation = (((Math.round(rawRotation / 90) * 90) % 360) + 360) % 360;
   const cropRatio: 'original' | VideoAspectRatio =
@@ -374,6 +475,8 @@ export function normalizePhotoEditSettings(args: Record<string, unknown>): Photo
     filter,
     brightness: Math.max(50, Math.min(160, Math.round(rawBrightness))),
     contrast: Math.max(60, Math.min(170, Math.round(rawContrast))),
+    saturation: Math.max(50, Math.min(160, Math.round(rawSaturation))),
+    sharpness: Math.max(0, Math.min(100, Math.round(rawSharpness))),
     rotation,
     cropRatio,
     ...(caption ? { caption } : {}),
@@ -397,7 +500,7 @@ export function buildChatTools(hasImageAttachment: boolean) {
           prompt_english: {
             type: 'string',
             description:
-              'A vivid, detailed, respectful English visual prompt (1 to 3 sentences) describing the subject, authentic African culture/clothing/skin tones when relevant, environment, lighting, and realism or requested style. Remove command verbs like "create an image of".',
+              'A vivid, detailed, photography-grade English visual prompt (2 to 3 concise sentences) describing the subject, crisp focus on eyes/face, natural hands and anatomy, authentic African culture/clothing/skin tones when relevant, environment, natural lighting, lens framing, and realistic textures. Remove command verbs like "create an image of". Avoid buzzword spam like "8k masterwork".',
           },
           aspect_ratio: {
             type: 'string',
@@ -568,17 +671,34 @@ export function buildChatTools(hasImageAttachment: boolean) {
       type: 'function',
       name: 'edit_uploaded_photo',
       description:
-        'Open and pre-configure the integrated real photo editor for the attached image when the user asks to edit, retouch, filter (B&W, sepia, warm), brighten, darken, increase contrast, rotate, crop/resize (9:16, 16:9, 1:1), or add text onto their photo — OR when they ask to transform the photo using generative AI (set needs_ai_edit=true so we stay honest about generative edit availability while offering local retouching). Do NOT call this if the user only asks to analyze, describe, or read text from the photo.',
+        'Open and pre-configure the integrated photo enhancement & editing tools for the attached image when the user asks to: (A) enhance HD quality, unblur/deblur a blurry photo, sharpen faces/portraits, restore an old/damaged photo, upscale resolution, preserve facial identity, or mentions "Remini" (set show_photo_enhancer=true, needs_ai_edit=false — BLANCH IA uses the free open-source CodeFormer engine as an honest alternative because the official Remini API is discontinued); (B) edit/filter (B&W, sepia, warm), brighten, darken, increase contrast, rotate, crop/resize (9:16, 16:9, 1:1), or add text onto their photo (set needs_ai_edit=false); OR (C) transform the photo with unrelated generative AI changes like replacing clothes, changing background, adding objects, or 3D cartoon style (set needs_ai_edit=true). Do NOT call this if the user only asks to analyze, describe, or read text from the photo.',
       parameters: {
         type: 'object',
         properties: {
           summary: {
             type: 'string',
-            description: 'Brief 1-2 sentence explanation in the user language of the adjustments applied or why AI generative editing is unavailable.',
+            description:
+              'Brief 1-2 sentence explanation in the user language. If show_photo_enhancer is true and the user mentioned Remini, honestly mention that the official Remini API is discontinued and that BLANCH IA uses the free open-source CodeFormer engine with a Before/After slider.',
+          },
+          show_photo_enhancer: {
+            type: 'boolean',
+            description:
+              'True when the user wants HD photo enhancement, deblurring, portrait sharpening, old photo restoration, upscaling, or "Remini".',
+          },
+          enhance_fidelity: {
+            type: 'number',
+            description:
+              'CodeFormer face identity fidelity from 0.5 (stronger restoration on very blurry/old photos) to 0.95 (maximum identity preservation). Default 0.75.',
+          },
+          enhance_upscale: {
+            type: 'number',
+            enum: [1, 2],
+            description: 'Use 2 for HD upscaling (default) or 1 for pure face restoration without enlarging.',
           },
           needs_ai_edit: {
             type: 'boolean',
-            description: 'True ONLY if the user asks for generative AI changes impossible with filters/crop/caption (e.g. changing clothes, replacing background, adding new objects, turning into 3D cartoon). False for brightness, contrast, B&W, sepia, warm, rotate, crop, or text caption.',
+            description:
+              'True ONLY if the user asks for generative AI changes impossible with CodeFormer restoration or filters/crop/caption (e.g. changing clothes, replacing background, adding new objects, turning into 3D cartoon). False for HD enhancement, unblur, restore old photo, Remini, brightness, contrast, B&W, sepia, warm, rotate, crop, or text caption.',
           },
           filter: {
             type: 'string',
@@ -591,6 +711,14 @@ export function buildChatTools(hasImageAttachment: boolean) {
           contrast: {
             type: 'number',
             description: '60 to 170 (105 is default).',
+          },
+          saturation: {
+            type: 'number',
+            description: '50 to 160 (100 is natural; use 105-115 to enhance vivid colors subtly).',
+          },
+          sharpness: {
+            type: 'number',
+            description: '0 to 100 (use 25-45 when user asks to sharpen or improve clarity while preserving facial identity).',
           },
           rotation: {
             type: 'number',
@@ -606,6 +734,33 @@ export function buildChatTools(hasImageAttachment: boolean) {
           },
         },
         required: ['summary', 'needs_ai_edit'],
+      },
+    });
+  } else {
+    tools.push({
+      type: 'function',
+      name: 'open_photo_enhancer',
+      description:
+        'Open the integrated « Amélioration photo HD — Alternative gratuite à Remini (CodeFormer) » panel inside the chat when the user asks to improve blurry photos, sharpen portraits, restore old photos, upscale image resolution, or asks about Remini WITHOUT having attached a photo yet. The panel includes a direct photo upload button, identity fidelity slider, and Before/After comparison slider.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: {
+            type: 'string',
+            description:
+              'Brief honest 1-2 sentence explanation in the user language noting that the official Remini API is discontinued and BLANCH IA uses the free open-source CodeFormer engine (invite them to pick a photo below).',
+          },
+          enhance_fidelity: {
+            type: 'number',
+            description: 'Default 0.75 (0.5 stronger restoration, 0.95 max identity preservation).',
+          },
+          enhance_upscale: {
+            type: 'number',
+            enum: [1, 2],
+            description: '2 for HD upscaling (default), 1 for pure restoration.',
+          },
+        },
+        required: ['summary'],
       },
     });
   }
@@ -636,8 +791,8 @@ export function buildBrainSystemInstruction(language: string, hasImage: boolean)
     '- Vidéo, clip, film, TikTok/Reel/Short vidéo ou animation d’une photo → APPELLE `prepare_video`.',
     '- Chanson, musique, paroles, gospel, rumba, afrobeat ou MP3 (uniquement si l’utilisateur veut vraiment une chanson, PAS si une demande d’image mentionne des gens qui chantent !) → APPELLE `compose_song`.',
     hasImage
-      ? '- Une photo est jointe : si l’utilisateur veut la modifier, retoucher, filtrer, recadrer, pivoter, éclaircir, ajouter un texte ou la transformer, APPELLE `edit_uploaded_photo`. Si l’utilisateur demande seulement de l’analyser ou de la lire, réponds directement en texte.'
-      : '- Pour la conversation générale, l’analyse de documents PDF/texte, la traduction, la rédaction, la correction et la programmation/aide technique, réponds directement en texte Markdown clair (avec blocs de code bien typés si nécessaire).',
+      ? '- Une photo est jointe : si l’utilisateur veut l’améliorer en HD, la déflouter, restaurer une vieille photo, rendre un portrait plus net, façon « Remini », la retoucher, filtrer, recadrer, pivoter, éclaircir, ajouter un texte ou la transformer, APPELLE `edit_uploaded_photo` (avec `show_photo_enhancer=true` pour l’amélioration HD / Remini / restauration). Si l’utilisateur demande seulement de l’analyser ou de la lire, réponds directement en texte.'
+      : '- Amélioration photo HD, défloutage, restauration de vieilles photos ou « Remini » sans photo jointe → APPELLE `open_photo_enhancer` (l’API officielle Remini est arrêtée ; ne prétends jamais utiliser Remini, explique honnêtement que BLANCH IA utilise le moteur gratuit open-source CodeFormer).',
     'RÈGLES D’HONNÊTETÉ ABSOLUES :',
     '- Ne dis JAMAIS que tu es « seulement un assistant textuel ».',
     '- Sans avoir appelé l’outil correspondant, ne prétends JAMAIS « Je génère votre image », « Voici votre logo/affiche », ni avoir créé un MP3 ou MP4.',
@@ -704,20 +859,27 @@ export function buildDiagnosticStatus(env: NodeJS.ProcessEnv = process.env) {
       },
       image_generate: {
         operational: true,
-        provider: hasPollinationsKey ? 'Pollinations (API key)' : 'Pollinations (sana, gratuit sans clé)',
+        provider: hasPollinationsKey
+          ? 'Pollinations HD (z-image-turbo avec secours sana)'
+          : 'Pollinations (sana, gratuit sans clé — plafonné à ~768px)',
         rateLimit: hasPollinationsKey ? 'Selon votre forfait Pollinations' : '1 image toutes les 45 s par réseau IP',
       },
       logo_design: {
         operational: hasGemini,
-        provider: 'Générateur vectoriel SVG intégré (téléchargement SVG + PNG 1024px)',
+        provider: 'Générateur vectoriel SVG intégré (SVG + PNG 1024px & HD 2048px)',
       },
       poster_flyer_design: {
         operational: hasGemini,
-        provider: 'Moteur graphique vectoriel SVG déterministe (9:16, 1:1, 16:9, PNG + SVG)',
+        provider: 'Moteur graphique vectoriel SVG déterministe (9:16 1080×1920, 1:1 1080×1080, 16:9 Full HD 1920×1080)',
+      },
+      photo_enhance_hd: {
+        operational: true,
+        provider: 'CodeFormer (open-source, gratuit via Hugging Face ZeroGPU — sans carte bancaire)',
+        note: 'Alternative gratuite honnête à l’API officielle Remini (arrêtée définitivement). Restauration faciale, défloutage, anciennes photos, aperçu avant/après et export PNG HD.',
       },
       image_edit_local: {
         operational: true,
-        provider: 'Canvas local intégré (luminosité, contraste, filtres, rotation, recadrage, texte, PNG réel)',
+        provider: 'Canvas local HD (jusqu’à 2560px, netteté, contraste, saturation, filtres, comparaison original, PNG)',
       },
       image_edit_ai: {
         operational: hasPollinationsKey,
@@ -728,19 +890,35 @@ export function buildDiagnosticStatus(env: NodeJS.ProcessEnv = process.env) {
       },
       video_ai: {
         operational: false,
-        provider: null,
-        reason: 'Aucun moteur IA vidéo gratuit sans clé payante n’est connecté côté serveur. Prompts + liens gratuits disponibles.',
+        provider: 'LTX-Video Distilled (Hugging Face ZeroGPU — gratuit)',
+        reason:
+          'Vrai moteur vidéo IA MP4 câblé via ZeroGPU (2 min/24 h anonyme, 5 min/24 h avec HF_TOKEN gratuit), non validé en direct tant que le quota partagé réseau reste épuisé. OpenAI Sora 2 API définitivement arrêtée (sept. 2026).',
       },
       photo_animation_local: {
         operational: true,
-        provider: 'Animateur local navigateur (zoom avant/arrière, panoramique, fondu, titre, 4/6/8s, MP4/WebM selon appareil)',
+        provider: 'Animateur local navigateur (Full HD 1080p / HD 720p, 30 ips, mouvement fluide, MP4/WebM selon appareil)',
       },
       music_sung_ai: {
         operational: false,
-        provider: null,
+        provider: 'ACE-Step (ZeroGPU, non vérifié) / ElevenLabs Music API (10 000 crédits/mois gratuits non commercial)',
+        elevenLabsConfigured: isConfiguredSecret(env.ELEVENLABS_API_KEY),
         lyricsAndTts: hasGemini,
-        reason: 'Aucun moteur IA gratuit de chanson chantée (MP3 + voix + instruments) n’est connecté sans facturation.',
+        reason:
+          'Aucun moteur gratuit de chanson chantée (MP3 + voix + instruments) n’est validé en direct aujourd’hui : ACE-Step (ZeroGPU) bloqué par le quota partagé, Suno sans API publique officielle, ELEVENLABS_API_KEY non configurée.',
       },
+      openai_migration: (() => {
+        const budget = getBudgetStatus(env);
+        return {
+          operational: false,
+          paidEnginesEnabled: budget.paidEnginesEnabled,
+          budgetMaxUsd: budget.maxBudgetUsd,
+          spentUsd: budget.spentUsd,
+          openaiKeyConfigured: budget.openaiKeyConfigured,
+          models: budget.models,
+          lockReason: budget.lockReason,
+          note: 'Architecture officielle OpenAI préparée et verrouillée à 0,00 USD. Aucun appel payant n’est possible sans autorisation explicite.',
+        };
+      })(),
       social_viral_pack: {
         operational: hasGemini,
         platforms: ['TikTok', 'Facebook', 'Instagram', 'YouTube'],
@@ -1006,6 +1184,12 @@ export async function executeBrainTurn(params: {
             aspectRatio,
             generatedImageUrl: `data:${gen.mimeType || 'image/jpeg'};base64,${gen.base64}`,
             generatedImageMime: gen.mimeType || 'image/jpeg',
+            imageWidth: gen.width,
+            imageHeight: gen.height,
+            imageBytes: gen.bytes,
+            qualityTier: gen.qualityTier,
+            qualityLabel: gen.qualityLabel,
+            qualityNote: gen.qualityNote,
             promptEnglish,
             provider: gen.provider || 'Pollinations',
             originalPrompt: lastUserText,
@@ -1017,7 +1201,9 @@ export async function executeBrainTurn(params: {
             ? 'Talá fɔtɔ na yo oyo **BLANCH IA** esali mbala moko.'
             : language === 'kg'
               ? 'Tala kifwanisu na nge yina **BLANCH IA** me sala.'
-              : 'Voici votre image générée directement par **BLANCH IA**.';
+              : gen.width && gen.height
+                ? `Voici votre image générée par **BLANCH IA** (résolution réelle : **${gen.width}×${gen.height} px**${gen.qualityLabel ? ` · ${gen.qualityLabel}` : ''}).`
+                : 'Voici votre image générée directement par **BLANCH IA**.';
         sendEvent({ type: 'delta', text: readyMsg });
       } else {
         sendEvent({
@@ -1043,38 +1229,81 @@ export async function executeBrainTurn(params: {
       return { emittedAny: true };
     }
 
+    if (primary.name === 'open_photo_enhancer') {
+      const rawFid = typeof args.enhance_fidelity === 'number' && Number.isFinite(args.enhance_fidelity) ? args.enhance_fidelity : 0.75;
+      const enhanceFidelity = Math.max(0.5, Math.min(0.95, Math.round(rawFid * 100) / 100));
+      const enhanceUpscale: 1 | 2 = args.enhance_upscale === 1 ? 1 : 2;
+      const summary =
+        typeof args.summary === 'string' && args.summary.trim()
+          ? args.summary.trim()
+          : 'L’API officielle **Remini** est définitivement arrêtée. BLANCH IA propose à la place le moteur gratuit open-source **CodeFormer** (sans carte bancaire) pour déflouter, restaurer vos anciennes photos et préserver les visages avec un aperçu avant/après. Importez une photo ci-dessous pour commencer.';
+
+      sendEvent({ type: 'intent', intent: 'image_edit', label: 'Amélioration HD' });
+      sendEvent({
+        type: 'inline_card',
+        card: {
+          kind: 'image_edit',
+          status: 'local_tool',
+          title: 'Amélioration photo HD — Alternative gratuite à Remini',
+          message:
+            'Restauration de portraits, défloutage, anciennes photos et agrandissement HD avec le moteur gratuit open-source CodeFormer (sans carte bancaire).',
+          showPhotoEnhancer: true,
+          showLocalPhotoEditor: false,
+          enhanceFidelity,
+          enhanceUpscale,
+        },
+      });
+      sendEvent({ type: 'delta', text: summary });
+      return { emittedAny: true };
+    }
+
     if (primary.name === 'edit_uploaded_photo' && hasImageAttachment) {
       const needsAiEdit = Boolean(args.needs_ai_edit);
+      const showPhotoEnhancer = Boolean(args.show_photo_enhancer);
+      const rawFid = typeof args.enhance_fidelity === 'number' && Number.isFinite(args.enhance_fidelity) ? args.enhance_fidelity : 0.75;
+      const enhanceFidelity = Math.max(0.5, Math.min(0.95, Math.round(rawFid * 100) / 100));
+      const enhanceUpscale: 1 | 2 = args.enhance_upscale === 1 ? 1 : 2;
       const editSettings = normalizePhotoEditSettings(args);
       const hasPollKey = Boolean(cleanApiKey(process.env.POLLINATIONS_API_KEY));
       const summary =
         typeof args.summary === 'string' && args.summary.trim()
           ? args.summary.trim()
-          : needsAiEdit
-            ? 'La retouche IA générative (changement de décor, vêtements ou style 3D) nécessite une clé API payante non activée. Vous pouvez utiliser l’éditeur photo local juste en dessous.'
-            : 'J’ai préparé l’éditeur photo intégré avec les réglages demandés. Vous pouvez ajuster et télécharger le PNG réel ci-dessous.';
+          : showPhotoEnhancer
+            ? 'J’ai préparé l’outil **Amélioration photo HD** avec **CodeFormer** (alternative gratuite open-source, car l’API officielle Remini est arrêtée). Cliquez sur **Améliorer en HD** ci-dessous pour restaurer la netteté et comparer avant/après.'
+            : needsAiEdit
+              ? 'La retouche IA générative (changement de décor, vêtements ou style 3D) nécessite une clé API payante non activée. Vous pouvez utiliser l’éditeur photo local juste en dessous.'
+              : 'J’ai préparé l’éditeur photo intégré avec les réglages demandés. Vous pouvez ajuster et télécharger le PNG réel ci-dessous.';
 
-      sendEvent({ type: 'intent', intent: 'image_edit', label: INTENT_LABELS.image_edit });
+      sendEvent({
+        type: 'intent',
+        intent: 'image_edit',
+        label: showPhotoEnhancer ? 'Amélioration HD' : INTENT_LABELS.image_edit,
+      });
       sendEvent({
         type: 'inline_card',
         card: {
           kind: 'image_edit',
-          status: needsAiEdit && !hasPollKey ? 'unavailable' : 'local_tool',
-          title:
-            needsAiEdit && !hasPollKey
+          status: needsAiEdit && !hasPollKey && !showPhotoEnhancer ? 'unavailable' : 'local_tool',
+          title: showPhotoEnhancer
+            ? 'Amélioration photo HD — Alternative gratuite à Remini'
+            : needsAiEdit && !hasPollKey
               ? 'Retouche IA générative non connectée'
               : 'Éditeur photo intégré prêt',
-          message:
-            needsAiEdit && !hasPollKey
+          message: showPhotoEnhancer
+            ? 'Restauration des visages, défloutage, anciennes photos et agrandissement HD via CodeFormer (open-source, gratuit, sans carte bancaire) avec aperçu avant/après.'
+            : needsAiEdit && !hasPollKey
               ? 'La transformation IA (changer un décor, des vêtements ou un style 3D) nécessite une clé API payante non activée. Aucune fausse retouche IA n’est simulée. L’éditeur local ci-dessous reste disponible pour retoucher et télécharger en PNG.'
               : 'Les réglages demandés sont appliqués directement. Ajustez librement puis téléchargez votre fichier PNG réel.',
           aspectRatio:
             editSettings.cropRatio && editSettings.cropRatio !== 'original'
               ? editSettings.cropRatio
               : '1:1',
+          showPhotoEnhancer,
+          enhanceFidelity,
+          enhanceUpscale,
           showLocalPhotoEditor: true,
           editSettings,
-          aiEditUnavailable: needsAiEdit && !hasPollKey,
+          aiEditUnavailable: needsAiEdit && !hasPollKey && !showPhotoEnhancer,
         },
       });
       sendEvent({ type: 'delta', text: summary });

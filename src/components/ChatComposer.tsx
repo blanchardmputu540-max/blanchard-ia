@@ -45,8 +45,9 @@ async function prepareImageAttachment(file: File): Promise<SelectedAttachment> {
   const allowed = new Set(['image/jpeg', 'image/png', 'image/webp']);
   const mime = allowed.has(file.type) ? file.type : 'image/jpeg';
 
-  // Compress large phone photos safely so uploads stay quick on Android / Netlify
-  if (file.size > 1_200_000 || !allowed.has(file.type)) {
+  // Keep original JPG/PNG/WebP untouched up to 2.2 MB so faces & details stay crisp.
+  // Only resize very large phone photos with high-quality smoothing & Q=0.94.
+  if (file.size > 2_200_000 || !allowed.has(file.type)) {
     const objectUrl = URL.createObjectURL(file);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -55,7 +56,7 @@ async function prepareImageAttachment(file: File): Promise<SelectedAttachment> {
         el.onerror = () => reject(new Error('Image illisible.'));
         el.src = objectUrl;
       });
-      const maxDim = 1600;
+      const maxDim = 2560;
       let w = img.width;
       let h = img.height;
       if (w > maxDim || h > maxDim) {
@@ -68,8 +69,10 @@ async function prepareImageAttachment(file: File): Promise<SelectedAttachment> {
       canvas.height = h;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas indisponible.');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, w, h);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
       const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
       return {
         id: createId('att'),

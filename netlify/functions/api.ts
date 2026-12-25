@@ -18,6 +18,15 @@ import {
   isPlaceholderKey,
   translateImagePromptToEnglish,
 } from '../../shared/aiBrain.ts';
+import { enhancePhotoWithCodeFormer } from '../../shared/photoEnhance.ts';
+import { getBudgetStatus } from '../../shared/budgetGuard.ts';
+import {
+  editOpenAiImage,
+  generateOpenAiImage,
+  normalizeOpenAiQuality,
+  normalizeOpenAiSize,
+} from '../../shared/openaiProvider.ts';
+import { generateFreeAiVideo } from '../../shared/freeVideo.ts';
 
 /**
  * Fonction Netlify v2 (Web Standard Request/Response) pour BLANCHARD AI.
@@ -833,10 +842,279 @@ async function handleImageGenerate(req: Request): Promise<Response> {
     ok: true,
     imageUrl: `data:${gen.mimeType || 'image/jpeg'};base64,${gen.base64}`,
     mimeType: gen.mimeType || 'image/jpeg',
+    width: gen.width,
+    height: gen.height,
+    bytes: gen.bytes,
+    qualityTier: gen.qualityTier,
+    qualityLabel: gen.qualityLabel,
+    qualityNote: gen.qualityNote,
     promptEnglish,
     provider: gen.provider || 'Pollinations',
     aspectRatio,
     directUrl: gen.directUrl,
+  });
+}
+
+async function handlePhotoEnhance(req: Request): Promise<Response> {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`photo_enhance:${ip}`, 10)) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: 'RATE_LIMIT',
+        error: 'Trop de demandes d’amélioration photo. Patientez une minute.',
+      },
+      429
+    );
+  }
+
+  const body = await readJsonBody(req);
+  if (!body) {
+    return jsonResponse({ ok: false, errorCode: 'INVALID_IMAGE', error: 'Requête invalide.' }, 400);
+  }
+
+  let rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  let mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+  if (rawBase64.startsWith('data:')) {
+    const match = rawBase64.match(/^data:([^;]+);base64,(.*)$/s);
+    if (match) {
+      if (!mimeType) mimeType = match[1];
+      rawBase64 = match[2].trim();
+    }
+  }
+  if (!mimeType) mimeType = 'image/jpeg';
+
+  if (!rawBase64 || rawBase64.length > 8_200_000) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: rawBase64 ? 'IMAGE_TOO_LARGE' : 'INVALID_IMAGE',
+        error: rawBase64
+          ? 'Image trop volumineuse (maximum 6 Mo pour l’amélioration HD).'
+          : 'Aucune image fournie.',
+      },
+      400
+    );
+  }
+
+  const buf = Buffer.from(rawBase64, 'base64');
+  const result = await enhancePhotoWithCodeFormer({
+    imageBytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+    mimeType,
+    fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+    fidelity: typeof body.fidelity === 'number' ? body.fidelity : undefined,
+    upscale: body.upscale === 1 ? 1 : 2,
+    faceAlign: typeof body.faceAlign === 'boolean' ? body.faceAlign : true,
+    backgroundEnhance: typeof body.backgroundEnhance === 'boolean' ? body.backgroundEnhance : true,
+    faceUpsample: typeof body.faceUpsample === 'boolean' ? body.faceUpsample : true,
+    timeoutMs: 25_000,
+  });
+
+  if (!result.ok) {
+    const status =
+      result.errorCode === 'INVALID_IMAGE' || result.errorCode === 'IMAGE_TOO_LARGE'
+        ? 400
+        : result.errorCode === 'QUOTA_LIMIT'
+          ? 429
+          : result.errorCode === 'TIMEOUT'
+            ? 504
+            : 502;
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: result.errorCode,
+        error: result.error,
+      },
+      status
+    );
+  }
+
+  const outBytes = new Uint8Array(result.buffer.byteLength);
+  outBytes.set(result.buffer);
+  const headers: Record<string, string> = {
+    'Content-Type': result.mimeType,
+    'Cache-Control': 'no-store',
+    'X-Image-Width': String(result.width),
+    'X-Image-Height': String(result.height),
+    'X-Source-Width': String(result.sourceWidth),
+    'X-Source-Height': String(result.sourceHeight),
+    'X-Quality-Tier': result.qualityTier,
+    'X-Quality-Label': encodeURIComponent(result.qualityLabel),
+    'X-Provider': encodeURIComponent(result.provider),
+    'X-Fidelity': String(result.fidelity),
+    'X-Upscale-Used': String(result.upscaleUsed),
+    'Access-Control-Expose-Headers':
+      'X-Image-Width, X-Image-Height, X-Source-Width, X-Source-Height, X-Quality-Tier, X-Quality-Label, X-Provider, X-Fidelity, X-Upscale-Used, X-Upscale-Note',
+    ...SECURITY_HEADERS,
+  };
+  if (result.upscaleNote) {
+    headers['X-Upscale-Note'] = encodeURIComponent(result.upscaleNote);
+  }
+  return new Response(outBytes, { status: 200, headers });
+}
+
+async function handleOpenAiImageGenerate(req: Request): Promise<Response> {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`openai_img:${ip}`, 10)) {
+    return jsonResponse(
+      { ok: false, errorCode: 'RATE_LIMIT', error: 'Trop de requêtes. Patientez une minute.' },
+      429
+    );
+  }
+  const body = await readJsonBody(req);
+  if (!body) {
+    return jsonResponse({ ok: false, errorCode: 'INVALID_REQUEST', error: 'Requête invalide.' }, 400);
+  }
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length < 3 || prompt.length > 3200) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: 'INVALID_PROMPT',
+        error: 'Décrivez l’image souhaitée (entre 3 et 3 200 caractères).',
+      },
+      400
+    );
+  }
+  const result = await generateOpenAiImage({
+    prompt,
+    variant: body.variant === 'flare' ? 'flare' : 'sunburst',
+    quality: normalizeOpenAiQuality(body.quality),
+    size: normalizeOpenAiSize(body.size),
+    confirmPaid: body.confirmPaid === true,
+  });
+  return jsonResponse({ ...result }, result.httpStatus);
+}
+
+async function handleOpenAiImageEdit(req: Request): Promise<Response> {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`openai_edit:${ip}`, 8)) {
+    return jsonResponse(
+      { ok: false, errorCode: 'RATE_LIMIT', error: 'Trop de requêtes de retouche. Patientez une minute.' },
+      429
+    );
+  }
+  const body = await readJsonBody(req);
+  if (!body) {
+    return jsonResponse({ ok: false, errorCode: 'INVALID_REQUEST', error: 'Requête invalide.' }, 400);
+  }
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length < 3 || prompt.length > 3200) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: 'INVALID_PROMPT',
+        error: 'Décrivez la retouche souhaitée (entre 3 et 3 200 caractères).',
+      },
+      400
+    );
+  }
+
+  let rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  let mimeType =
+    typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
+  if (rawBase64.startsWith('data:')) {
+    const match = rawBase64.match(/^data:([^;]+);base64,(.*)$/s);
+    if (match) {
+      if (!mimeType) mimeType = match[1].toLowerCase();
+      rawBase64 = match[2].trim();
+    }
+  }
+  if (!mimeType) mimeType = 'image/jpeg';
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: 'INVALID_IMAGE',
+        error: 'Format d’image non pris en charge (utilisez JPG, PNG ou WebP).',
+      },
+      400
+    );
+  }
+  if (!rawBase64 || rawBase64.length > 8_200_000) {
+    return jsonResponse(
+      {
+        ok: false,
+        errorCode: rawBase64 ? 'IMAGE_TOO_LARGE' : 'INVALID_IMAGE',
+        error: rawBase64 ? 'Image trop volumineuse (maximum 6 Mo).' : 'Aucune image fournie.',
+      },
+      400
+    );
+  }
+
+  const buf = Buffer.from(rawBase64, 'base64');
+  const result = await editOpenAiImage({
+    imageBytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+    mimeType,
+    fileName: typeof body.fileName === 'string' ? body.fileName.slice(0, 80) : undefined,
+    prompt,
+    variant: body.variant === 'flare' ? 'flare' : 'sunburst',
+    quality: normalizeOpenAiQuality(body.quality),
+    size: normalizeOpenAiSize(body.size),
+    confirmPaid: body.confirmPaid === true,
+  });
+  return jsonResponse({ ...result }, result.httpStatus);
+}
+
+async function handleVideoGenerateFree(req: Request): Promise<Response> {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`video_free:${ip}`, 6)) {
+    return jsonResponse(
+      { ok: false, errorCode: 'RATE_LIMIT', error: 'Trop de demandes vidéo. Patientez une minute.' },
+      429
+    );
+  }
+  const body = await readJsonBody(req);
+  if (!body) {
+    return jsonResponse({ ok: false, errorCode: 'INVALID_PROMPT', error: 'Requête invalide.' }, 400);
+  }
+  const suppliedEnglish = typeof body.promptEnglish === 'string' ? body.promptEnglish.trim() : '';
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!suppliedEnglish && !rawPrompt) {
+    return jsonResponse(
+      { ok: false, errorCode: 'INVALID_PROMPT', error: 'Décrivez la scène vidéo à générer.' },
+      400
+    );
+  }
+  if (suppliedEnglish.length > 1000 || rawPrompt.length > 2500) {
+    return jsonResponse({ ok: false, errorCode: 'INVALID_PROMPT', error: 'Description vidéo trop longue.' }, 400);
+  }
+  const aspectRatio: '9:16' | '16:9' | '1:1' =
+    body.aspectRatio === '9:16' || body.aspectRatio === '16:9' || body.aspectRatio === '1:1'
+      ? body.aspectRatio
+      : detectAspectRatio(rawPrompt || suppliedEnglish, '16:9');
+  const promptEnglish =
+    suppliedEnglish || (await translateImagePromptToEnglish(rawPrompt, getApiKey()));
+  const result = await generateFreeAiVideo({
+    promptEnglish,
+    aspectRatio,
+    timeoutMs: 25_000,
+  });
+  if (!result.ok) {
+    const status =
+      result.errorCode === 'INVALID_PROMPT'
+        ? 400
+        : result.errorCode === 'QUOTA_LIMIT'
+          ? 429
+          : result.errorCode === 'TIMEOUT'
+            ? 504
+            : 502;
+    return jsonResponse({ ok: false, errorCode: result.errorCode, error: result.error }, status);
+  }
+  const outBytes = new Uint8Array(result.buffer.byteLength);
+  outBytes.set(result.buffer);
+  return new Response(outBytes, {
+    status: 200,
+    headers: {
+      'Content-Type': result.mimeType,
+      'Cache-Control': 'no-store',
+      'X-Video-Width': String(result.width),
+      'X-Video-Height': String(result.height),
+      'X-Video-Duration': String(result.durationSec),
+      'X-Provider': encodeURIComponent(result.provider),
+      'Access-Control-Expose-Headers': 'X-Video-Width, X-Video-Height, X-Video-Duration, X-Provider',
+      ...SECURITY_HEADERS,
+    },
   });
 }
 
@@ -871,6 +1149,9 @@ export default async function handler(req: Request): Promise<Response> {
   if (pathname === '/api/diagnostics' && method === 'GET') {
     return jsonResponse(buildDiagnosticStatus(process.env));
   }
+  if (pathname === '/api/budget' && method === 'GET') {
+    return jsonResponse({ ...getBudgetStatus(process.env) });
+  }
   if (pathname === '/api/chat' && method === 'POST') {
     return handleChat(req);
   }
@@ -893,8 +1174,20 @@ export default async function handler(req: Request): Promise<Response> {
   if (pathname === '/api/video/generate' && method === 'POST') {
     return handleVideoGenerate(req);
   }
+  if (pathname === '/api/video/generate-free' && method === 'POST') {
+    return handleVideoGenerateFree(req);
+  }
   if (pathname === '/api/image/generate' && method === 'POST') {
     return handleImageGenerate(req);
+  }
+  if (pathname === '/api/openai/image/generate' && method === 'POST') {
+    return handleOpenAiImageGenerate(req);
+  }
+  if (pathname === '/api/openai/image/edit' && method === 'POST') {
+    return handleOpenAiImageEdit(req);
+  }
+  if (pathname === '/api/photo/enhance' && method === 'POST') {
+    return handlePhotoEnhance(req);
   }
 
   return jsonResponse({ error: 'Endpoint API introuvable.' }, 404);

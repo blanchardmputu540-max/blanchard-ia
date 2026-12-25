@@ -179,7 +179,7 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
     aspectRatio === '9:16'
       ? { w: 1080, h: 1920 }
       : aspectRatio === '16:9'
-        ? { w: 1280, h: 720 }
+        ? { w: 1920, h: 1080 }
         : { w: 1080, h: 1080 };
 
   const { w, h } = dims;
@@ -192,18 +192,18 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
   const accent = escapeXml(sanitizeHexColor(data.accentColor, '#F59E0B'));
   const textCol = escapeXml(sanitizeHexColor(data.textColor, '#F8FAFC'));
 
-  const padX = isWide ? 84 : 84;
-  const cardTop = isTall ? 170 : isWide ? 54 : 84;
-  const cardBottom = h - (isTall ? 170 : isWide ? 54 : 84);
+  const padX = isWide ? 126 : 84;
+  const cardTop = isTall ? 170 : isWide ? 78 : 84;
+  const cardBottom = h - (isTall ? 170 : isWide ? 78 : 84);
   const cardH = cardBottom - cardTop;
 
   const badgeText = data.badge ? data.badge.toUpperCase() : '';
-  const titleFontSize = isTall ? 88 : isWide ? 62 : 70;
+  const titleFontSize = isTall ? 88 : isWide ? 92 : 70;
   const titleMaxChars = isTall ? 17 : isWide ? 26 : 19;
   const titleLines = wrapTextLines(data.title, titleMaxChars, isWide ? 2 : 3);
   const titleLineH = Math.round(titleFontSize * 1.14);
 
-  const subFontSize = isTall ? 38 : isWide ? 26 : 30;
+  const subFontSize = isTall ? 38 : isWide ? 39 : 30;
   const subMaxChars = isTall ? 34 : isWide ? 50 : 38;
   const subLines = data.subtitle ? wrapTextLines(data.subtitle, subMaxChars, 2) : [];
 
@@ -212,19 +212,19 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
   if (data.location) metaParts.push(data.location);
 
   // Vertical layout cursors
-  let y = isTall ? 330 : isWide ? 150 : 210;
+  let y = isTall ? 330 : isWide ? 225 : 210;
   const els: string[] = [];
 
   if (badgeText) {
-    const bw = Math.min(w - padX * 2 - 40, Math.max(220, badgeText.length * 18 + 64));
-    const bh = isWide ? 44 : 56;
+    const bw = Math.min(w - padX * 2 - 40, Math.max(isWide ? 320 : 220, badgeText.length * (isWide ? 26 : 18) + (isWide ? 96 : 64)));
+    const bh = isWide ? 66 : 56;
     els.push(
-      `<rect x="${cx - bw / 2}" y="${y - bh / 2}" width="${bw}" height="${bh}" rx="${bh / 2}" fill="${accent}" fill-opacity="0.18" stroke="${accent}" stroke-width="2.5"/>`,
-      `<text x="${cx}" y="${y + (isWide ? 7 : 9)}" text-anchor="middle" fill="${accent}" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isWide ? 20 : 24}" font-weight="800" letter-spacing="3">${escapeXml(badgeText)}</text>`
+      `<rect x="${cx - bw / 2}" y="${y - bh / 2}" width="${bw}" height="${bh}" rx="${bh / 2}" fill="${accent}" fill-opacity="0.18" stroke="${accent}" stroke-width="${isWide ? 3 : 2.5}"/>`,
+      `<text x="${cx}" y="${y + (isWide ? 10 : 9)}" text-anchor="middle" fill="${accent}" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isWide ? 29 : 24}" font-weight="800" letter-spacing="${isWide ? 4 : 3}">${escapeXml(badgeText)}</text>`
     );
-    y += isTall ? 130 : isWide ? 86 : 106;
+    y += isTall ? 130 : isWide ? 128 : 106;
   } else {
-    y += isTall ? 70 : isWide ? 36 : 50;
+    y += isTall ? 70 : isWide ? 54 : 50;
   }
 
   // Title
@@ -236,9 +236,9 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
   y += titleLines.length * titleLineH + (isTall ? 34 : isWide ? 20 : 24);
 
   // Accent divider bar
-  const divW = isTall ? 180 : 140;
-  els.push(`<rect x="${cx - divW / 2}" y="${y - 10}" width="${divW}" height="7" rx="3.5" fill="url(#accentGrad)"/>`);
-  y += isTall ? 56 : isWide ? 36 : 44;
+  const divW = isTall ? 180 : isWide ? 210 : 140;
+  els.push(`<rect x="${cx - divW / 2}" y="${y - 10}" width="${divW}" height="${isWide ? 10 : 7}" rx="5" fill="url(#accentGrad)"/>`);
+  y += isTall ? 56 : isWide ? 54 : 44;
 
   // Subtitle
   subLines.forEach((line, idx) => {
@@ -247,27 +247,27 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
     );
   });
   if (subLines.length > 0) {
-    y += subLines.length * Math.round(subFontSize * 1.32) + (isTall ? 56 : isWide ? 26 : 36);
+    y += subLines.length * Math.round(subFontSize * 1.32) + (isTall ? 56 : isWide ? 40 : 36);
   }
 
   // Date & location card
   if (metaParts.length > 0) {
-    const boxW = Math.min(w - padX * 2 - 48, isWide ? 860 : 780);
-    const boxH = metaParts.length === 2 ? (isTall ? 156 : isWide ? 96 : 124) : (isTall ? 92 : 70);
+    const boxW = Math.min(w - padX * 2 - 48, isWide ? 1280 : 780);
+    const boxH = metaParts.length === 2 ? (isTall ? 156 : isWide ? 142 : 124) : (isTall ? 92 : isWide ? 102 : 70);
     els.push(
-      `<rect x="${cx - boxW / 2}" y="${y}" width="${boxW}" height="${boxH}" rx="22" fill="#FFFFFF" fill-opacity="0.07" stroke="${accent}" stroke-opacity="0.45" stroke-width="2"/>`
+      `<rect x="${cx - boxW / 2}" y="${y}" width="${boxW}" height="${boxH}" rx="${isWide ? 30 : 22}" fill="#FFFFFF" fill-opacity="0.07" stroke="${accent}" stroke-opacity="0.45" stroke-width="${isWide ? 3 : 2}"/>`
     );
     metaParts.forEach((part, idx) => {
       const py =
         metaParts.length === 2
           ? y + boxH * (idx === 0 ? 0.4 : 0.75)
           : y + boxH * 0.6;
-      const fs = isTall ? 33 : isWide ? 23 : 27;
+      const fs = isTall ? 33 : isWide ? 34 : 27;
       els.push(
         `<text x="${cx}" y="${py}" text-anchor="middle" fill="${idx === 0 ? accent : textCol}" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${fs}" font-weight="${idx === 0 ? '800' : '600'}">${escapeXml(part)}</text>`
       );
     });
-    y += boxH + (isTall ? 68 : isWide ? 28 : 44);
+    y += boxH + (isTall ? 68 : isWide ? 42 : 44);
   }
 
   // Highlights bullets
@@ -286,27 +286,27 @@ export function buildPosterSvg(data: PosterDesignData, aspectRatio: SvgAspectRat
   } else if (data.highlights && data.highlights.length > 0 && isWide) {
     const line = data.highlights.slice(0, 3).join('  •  ');
     els.push(
-      `<text x="${cx}" y="${y + 12}" text-anchor="middle" fill="${textCol}" fill-opacity="0.9" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="22" font-weight="600">${escapeXml(line)}</text>`
+      `<text x="${cx}" y="${y + 18}" text-anchor="middle" fill="${textCol}" fill-opacity="0.9" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="33" font-weight="600">${escapeXml(line)}</text>`
     );
-    y += 46;
+    y += 68;
   }
 
   // CTA button positioned gracefully near the bottom of the inner frame
-  const footerY = cardBottom - (isTall ? 92 : isWide ? 44 : 66);
+  const footerY = cardBottom - (isTall ? 92 : isWide ? 66 : 66);
   if (data.cta) {
     const ctaText = data.cta.toUpperCase();
-    const ctaW = Math.min(w - padX * 2 - 80, Math.max(320, ctaText.length * 20 + 96));
-    const ctaH = isTall ? 88 : isWide ? 56 : 70;
-    const ctaY = footerY - (data.contact ? (isTall ? 156 : isWide ? 98 : 118) : (isTall ? 88 : 66));
+    const ctaW = Math.min(w - padX * 2 - 80, Math.max(isWide ? 480 : 320, ctaText.length * (isWide ? 30 : 20) + (isWide ? 140 : 96)));
+    const ctaH = isTall ? 88 : isWide ? 84 : 70;
+    const ctaY = footerY - (data.contact ? (isTall ? 156 : isWide ? 146 : 118) : (isTall ? 88 : isWide ? 98 : 66));
     els.push(
       `<rect x="${cx - ctaW / 2}" y="${ctaY}" width="${ctaW}" height="${ctaH}" rx="${ctaH / 2}" fill="url(#accentGrad)"/>`,
-      `<text x="${cx}" y="${ctaY + ctaH / 2 + (isWide ? 8 : 11)}" text-anchor="middle" fill="#060D1F" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isTall ? 30 : isWide ? 22 : 25}" font-weight="900" letter-spacing="1.5">${escapeXml(ctaText)}</text>`
+      `<text x="${cx}" y="${ctaY + ctaH / 2 + (isWide ? 12 : 11)}" text-anchor="middle" fill="#060D1F" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isTall ? 30 : isWide ? 33 : 25}" font-weight="900" letter-spacing="${isWide ? 2 : 1.5}">${escapeXml(ctaText)}</text>`
     );
   }
 
   if (data.contact) {
     els.push(
-      `<text x="${cx}" y="${footerY}" text-anchor="middle" fill="${textCol}" fill-opacity="0.82" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isTall ? 28 : isWide ? 20 : 23}" font-weight="600">${escapeXml(data.contact)}</text>`
+      `<text x="${cx}" y="${footerY}" text-anchor="middle" fill="${textCol}" fill-opacity="0.82" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="${isTall ? 28 : isWide ? 30 : 23}" font-weight="600">${escapeXml(data.contact)}</text>`
     );
   }
 
