@@ -9,6 +9,7 @@ import {
   Info,
   Loader2,
   Lock,
+  Maximize2,
   Moon,
   MoveHorizontal,
   Music,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Sun,
   Upload,
+  X,
 } from 'lucide-react';
 import { buildPosterSvg, svgToDataUrl } from '../../shared/svgDesign';
 import {
@@ -1417,6 +1419,50 @@ function FreeAiVideoPanel({ card }: { card: InlineMediaCardData }) {
   );
 }
 
+async function downloadNativeImageFormat(
+  imageUrl: string,
+  format: 'png' | 'jpeg',
+  filename: string
+): Promise<void> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Impossible de lire le fichier image original.'));
+    el.src = imageUrl;
+  });
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas indisponible.');
+  ctx.imageSmoothingEnabled = false;
+  if (format === 'jpeg') {
+    ctx.fillStyle = '#040914';
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.drawImage(img, 0, 0, w, h);
+  const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+  const quality = format === 'jpeg' ? 0.95 : undefined;
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('Export impossible.'))),
+      mime,
+      quality
+    );
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function GeneratedImageView({
   card,
   onUpdateCard,
@@ -1425,6 +1471,8 @@ function GeneratedImageView({
   onUpdateCard?: (nextCard: InlineMediaCardData) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [exportingFmt, setExportingFmt] = useState<'png' | 'jpeg' | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [cooldown, setCooldown] = useState<number>(card.retryAfterSec ?? 0);
 
   useEffect(() => {
@@ -1636,28 +1684,79 @@ function GeneratedImageView({
       : card.generatedImageMime?.includes('webp')
         ? 'webp'
         : 'jpg';
+    const dimSlug = card.imageWidth && card.imageHeight ? `${card.imageWidth}x${card.imageHeight}` : 'image';
     const dimText =
       card.imageWidth && card.imageHeight ? `${card.imageWidth}×${card.imageHeight} px` : '';
     const sizeText = formatFileSizeFr(card.imageBytes);
+
+    const handleFormatExport = async (fmt: 'png' | 'jpeg') => {
+      if (!card.generatedImageUrl || exportingFmt) return;
+      setExportingFmt(fmt);
+      try {
+        await downloadNativeImageFormat(
+          card.generatedImageUrl,
+          fmt,
+          `blanch-ia-${dimSlug}.${fmt === 'png' ? 'png' : 'jpg'}`
+        );
+      } finally {
+        setExportingFmt(null);
+      }
+    };
+
     return (
       <div className="mt-2.5 space-y-2.5">
-        <div className="overflow-hidden rounded-2xl border border-[var(--border-accent)] bg-[#040914] max-w-[540px]">
-          <img
-            src={card.generatedImageUrl}
-            alt={card.originalPrompt || 'Image générée par BLANCH IA'}
-            className="w-full h-auto max-h-[540px] object-contain block"
-          />
+        <div className="relative overflow-hidden rounded-2xl border border-[var(--border-accent)] bg-[#040914] max-w-[540px] group">
+          <button
+            type="button"
+            onClick={() => setLightboxOpen(true)}
+            className="block w-full text-left focus:outline-none cursor-zoom-in"
+            title="Voir l’image en taille native réelle"
+          >
+            <img
+              src={card.generatedImageUrl}
+              alt={card.originalPrompt || 'Image générée par BLANCH IA'}
+              className="w-full h-auto max-h-[540px] object-contain block"
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => setLightboxOpen(true)}
+            className="absolute top-2.5 right-2.5 min-h-[30px] px-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white text-[11px] font-medium inline-flex items-center gap-1 backdrop-blur-sm transition-colors"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>Taille réelle</span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <a
             href={card.generatedImageUrl}
-            download={`blanch-ia-${card.imageWidth ? `${card.imageWidth}x${card.imageHeight}` : 'image'}.${ext}`}
+            download={`blanch-ia-${dimSlug}-original.${ext}`}
             className="min-h-[40px] px-4 rounded-full bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap"
           >
             <Download className="w-4 h-4 shrink-0" />
             <span>Télécharger (original)</span>
           </a>
+
+          <button
+            type="button"
+            disabled={exportingFmt !== null}
+            onClick={() => void handleFormatExport('png')}
+            className="min-h-[40px] px-3.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-accent)] text-[var(--text-accent)] text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>{exportingFmt === 'png' ? 'Export PNG...' : 'PNG sans perte'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingFmt !== null}
+            onClick={() => void handleFormatExport('jpeg')}
+            className="min-h-[40px] px-3.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>{exportingFmt === 'jpeg' ? 'Export JPEG...' : 'JPEG 95%'}</span>
+          </button>
 
           {onUpdateCard && (
             <button
@@ -1670,11 +1769,11 @@ function GeneratedImageView({
               <span>Regénérer</span>
             </button>
           )}
-
-          <span className="text-[11px] text-[var(--text-muted)] ml-1">
-            {[card.provider, dimText, sizeText, card.qualityLabel].filter(Boolean).join(' · ')}
-          </span>
         </div>
+
+        <p className="text-[11px] text-[var(--text-muted)]">
+          {[card.provider, dimText, sizeText, card.qualityLabel].filter(Boolean).join(' · ')}
+        </p>
 
         {card.qualityNote && (
           <p className="text-[11px] leading-relaxed text-[var(--text-muted)] flex items-start gap-1.5">
@@ -1684,6 +1783,44 @@ function GeneratedImageView({
         )}
 
         <OpenAiImageGuardPanel card={card} onUpdateCard={onUpdateCard} />
+
+        {lightboxOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Aperçu en taille native réelle"
+            onClick={() => setLightboxOpen(false)}
+            className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 overflow-auto"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxOpen(false)}
+              className="fixed top-4 right-4 min-h-[40px] min-w-[40px] rounded-full bg-white/15 hover:bg-white/25 text-white inline-flex items-center justify-center transition-colors"
+              aria-label="Fermer l’aperçu"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={card.generatedImageUrl}
+              alt={card.originalPrompt || 'Image originale taille réelle'}
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-none max-h-none rounded-lg border border-white/15 shadow-2xl"
+              style={
+                card.imageWidth && card.imageHeight
+                  ? { width: `${card.imageWidth}px`, height: `${card.imageHeight}px` }
+                  : undefined
+              }
+            />
+            <p
+              onClick={(e) => e.stopPropagation()}
+              className="mt-3 text-xs text-slate-300 text-center"
+            >
+              Résolution native originale : {dimText || 'inconnue'}
+              {sizeText ? ` · ${sizeText}` : ''}
+              {card.qualityLabel ? ` · ${card.qualityLabel}` : ''}
+            </p>
+          </div>
+        )}
       </div>
     );
   }

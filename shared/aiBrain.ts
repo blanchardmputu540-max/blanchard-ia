@@ -378,7 +378,7 @@ async function fetchImageCandidate(
       info &&
       info.qualityTier === 'standard';
     const qualityNote = isFreeCapped
-      ? `Résolution réelle plafonnée à ${info.width}×${info.height} px par le moteur gratuit (sana), qui ajoute aussi un filigrane. Aucun agrandissement artificiel appliqué.`
+      ? `Résolution native réelle plafonnée à ${info.width}×${info.height} px (non HD) par le moteur gratuit Pollinations « sana », qui compresse en JPEG (~81) et ajoute un filigrane. BLANCH IA affiche et télécharge le fichier original sans redimensionnement ni compression supplémentaire.`
       : undefined;
 
     return {
